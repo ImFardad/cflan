@@ -2,14 +2,15 @@
 
 A lightweight, low-latency **Virtual LAN (VLAN)** for Windows LAN gaming powered by **Cloudflare Workers + Durable Objects** (free tier) and a native **Go + Wintun** client.
 
-## Features (v1.3.2)
+## Features (v1.4.0)
 
+- **Multi-Port Active Lanes + Seamless Handover:** Runs 3 concurrent WebSocket lanes across Cloudflare HTTPS ports (`443`, `8443`, `2053`, `2083`, `2087`, `2096`) simultaneously (`--lanes`, `--ports`) and proactively rotates the oldest lane every 15s (`--handover`) onto a fresh port without dropping a single packet.
+- **Smartest-Lane Routing:** Both client and Worker automatically route traffic over the healthiest, lowest-latency lane with zero duplicate packets.
 - **Static Deterministic Virtual IPs:** Each device gets a deterministic IP in `10.66.0.10–250` derived from its `clientId` (or pass `--ip 10.66.0.x`), so friends **never swap IPs** across reconnects or restarts.
-- **Custom Domain Ready:** Uses standard DNS directly to your Cloudflare Custom Domain (`--url https://lan.yourdomain.com`) or `workers.dev` URL with zero extra probing.
+- **Custom Domain Ready:** Works seamlessly with your Cloudflare Custom Domain (`--url https://lan.yourdomain.com`) or `workers.dev`.
 - **OS Noise Filtering & Windows Firewall Auto-Setup:** Filters out Windows IGMP/mDNS/SSDP/APIPA chatter, sets `cflan0` metric to `5`, and marks the adapter `Private` so LAN games and ICMP pings aren't blocked.
-- **Duplicate & Stale Peer Cleanup:** Evicts inactive/zombie connections after 35 seconds (while client detects dead sockets in 18s) and replaces stale same-device sessions immediately (also supports `--reset` to clear a room on connect).
-- **Live Terminal Dashboard & Peer Ping:** Colorized TUI showing your virtual IP, Cloudflare edge datacenter, reconnect counter, traffic stats, connected devices, and real-time **end-to-end ping to every peer**.
-- **Interactive Hotkeys:** `[P]` Ping all peers, `[1-9]` Ping a specific device (4x burst with loss/min/avg/max), `[C]` Copy your virtual IP, `[R]` Reconnect, `[Q]` / `Ctrl+C` Quit.
+- **Live Terminal Dashboard & Peer Ping:** Colorized TUI showing active port lanes (`● :443`, `● :8443`, `● :2053`), handovers, drops, virtual IPs, and real-time **end-to-end ping to every peer**.
+- **Interactive Hotkeys:** `[P]` Ping all peers, `[1-9]` Ping a specific device (4x burst with loss/min/avg/max), `[C]` Copy your virtual IP, `[R]` Rotate oldest lane onto a fresh port, `[Q]` / `Ctrl+C` Quit.
 - **GitHub Actions CI/CD:** Automatically tests, builds `cflan.exe`, and publishes GitHub Releases on every `v*` tag.
 
 ## Architecture

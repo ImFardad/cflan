@@ -9,6 +9,7 @@ interface PeerMeta {
   ip: string;
   name: string;
   clientId: string;
+  connId: string;
   joinedAt: number;
   lastSeen: number;
 }
@@ -20,9 +21,10 @@ const MSG_PONG = 0x04;
 const MSG_PEER_PING = 0x06;
 const MSG_PEER_PONG = 0x07;
 
-const STALE_TIMEOUT_MS = 35_000;
-const ALARM_INTERVAL_MS = 15_000;
-const TOUCH_THROTTLE_MS = 3_000;
+const STALE_TIMEOUT_MS = 25_000;
+const ALARM_INTERVAL_MS = 12_000;
+const TOUCH_THROTTLE_MS = 2_000;
+const MAX_LANES_PER_CLIENT = 5;
 
 const encoder = new TextEncoder();
 
@@ -75,7 +77,7 @@ export default {
       return Response.json({
         ok: true,
         service: "cflan-switch",
-        version: "1.3.2",
+        version: "1.4.0",
         colo: cf?.colo ?? "unknown",
         ts: Date.now(),
       });
@@ -129,11 +131,14 @@ export class LanSwitch extends DurableObject<Env> {
     const rawName = (url.searchParams.get("name") || "Player").trim().slice(0, 32);
     const name = rawName || "Player";
     const clientId = (url.searchParams.get("clientId") || name).trim().slice(0, 64);
+    const connId = (url.searchParams.get("connId") || "").trim().slice(0, 64);
     const requestedIp = (url.searchParams.get("ip") || "").trim();
     const now = Date.now();
 
     let reusedIp: string | null = null;
+    let clientAlreadyOnline = false;
     const closingSockets = new Set<WebSocket>();
+    const sameClientLanes: Array<{ ws: WebSocket; meta: PeerMeta }> = [];
 
     for (const existing of this.ctx.getWebSockets()) {
       const meta = existing.deserializeAttachment() as PeerMeta | null;
@@ -147,14 +152,36 @@ export class LanSwitch extends DurableObject<Env> {
         continue;
       }
 
+      // Legacy clients without connId replace previous session; multi-lane clients send unique connId
+      const isLegacyReplace = !connId || !meta.connId;
       const isSameClient = meta.clientId === clientId;
-      const isStaleSameName = meta.name === name && now - meta.lastSeen > 4_000;
+      const isSameConn = connId !== "" && meta.connId === connId;
+      const isStaleSameName = meta.name === name && now - meta.lastSeen > 5_000;
 
-      if (isSameClient || isStaleSameName) {
+      if (isSameConn || (isSameClient && isLegacyReplace) || isStaleSameName) {
         reusedIp = meta.ip;
         closingSockets.add(existing);
         try {
           existing.close(1000, "Replaced by new connection");
+        } catch {
+          // ignore
+        }
+      } else if (isSameClient) {
+        reusedIp = meta.ip;
+        clientAlreadyOnline = true;
+        sameClientLanes.push({ ws: existing, meta });
+      }
+    }
+
+    // Cap concurrent lanes per clientId (close oldest if exceeding limit)
+    if (sameClientLanes.length >= MAX_LANES_PER_CLIENT) {
+      sameClientLanes.sort((a, b) => a.meta.joinedAt - b.meta.joinedAt);
+      const toClose = sameClientLanes.length - MAX_LANES_PER_CLIENT + 1;
+      for (let i = 0; i < toClose; i++) {
+        const old = sameClientLanes[i].ws;
+        closingSockets.add(old);
+        try {
+          old.close(1000, "Lane limit reached");
         } catch {
           // ignore
         }
@@ -164,13 +191,12 @@ export class LanSwitch extends DurableObject<Env> {
     const pair = new WebSocketPair();
     const [client, server] = Object.values(pair);
 
-    // Derive deterministic static IP from clientId (range 10.66.0.10..250) so peers never swap IPs
     const idHash = await sha256Bytes(`cflan-ip:${clientId}`);
     const deterministicOctet = 10 + (((idHash[0] << 8) | idHash[1]) % 241);
     const deterministicIp = `10.66.0.${deterministicOctet}`;
     const preferredIp = isValidLanIp(requestedIp) ? requestedIp : (reusedIp ?? deterministicIp);
 
-    const assignedIp = this.allocateIp(preferredIp, deterministicOctet, closingSockets);
+    const assignedIp = this.allocateIp(preferredIp, deterministicOctet, clientId, closingSockets);
     if (!assignedIp) {
       return new Response("Virtual LAN is full (max 254 peers)", { status: 503 });
     }
@@ -179,6 +205,7 @@ export class LanSwitch extends DurableObject<Env> {
       ip: assignedIp,
       name,
       clientId,
+      connId: connId || crypto.randomUUID(),
       joinedAt: now,
       lastSeen: now,
     };
@@ -187,7 +214,12 @@ export class LanSwitch extends DurableObject<Env> {
     server.serializeAttachment(meta);
 
     await this.ensureAlarm();
-    this.broadcastPeers(closingSockets);
+    if (clientAlreadyOnline) {
+      // Only send peer list to the newly opened lane; other peers already know this client is online
+      this.sendPeersToSocket(server, meta.ip, closingSockets);
+    } else {
+      this.broadcastPeers(closingSockets);
+    }
 
     return new Response(null, { status: 101, webSocket: client });
   }
@@ -202,12 +234,15 @@ export class LanSwitch extends DurableObject<Env> {
   async alarm(): Promise<void> {
     const now = Date.now();
     const closingSockets = new Set<WebSocket>();
+    const evictedClients = new Set<string>();
+    const activeClients = new Set<string>();
     let remaining = 0;
 
     for (const ws of this.ctx.getWebSockets()) {
       const meta = ws.deserializeAttachment() as PeerMeta | null;
       if (isMetaStale(meta, now)) {
         closingSockets.add(ws);
+        if (meta?.clientId) evictedClients.add(meta.clientId);
         try {
           ws.close(1000, "Inactive timeout");
         } catch {
@@ -215,10 +250,20 @@ export class LanSwitch extends DurableObject<Env> {
         }
       } else {
         remaining++;
+        if (meta?.clientId) activeClients.add(meta.clientId);
       }
     }
 
-    if (closingSockets.size > 0) {
+    // Broadcast only if a peer actually lost ALL of its active lanes
+    let peerCountChanged = false;
+    for (const cid of evictedClients) {
+      if (!activeClients.has(cid)) {
+        peerCountChanged = true;
+        break;
+      }
+    }
+
+    if (peerCountChanged) {
       this.broadcastPeers(closingSockets);
     }
 
@@ -227,50 +272,81 @@ export class LanSwitch extends DurableObject<Env> {
     }
   }
 
-  private allocateIp(preferredIp: string, startOctet: number, skip: Set<WebSocket>): string | null {
-    const used = new Set<string>();
+  private allocateIp(
+    preferredIp: string,
+    startOctet: number,
+    selfClientId: string,
+    skip: Set<WebSocket>
+  ): string | null {
+    const usedByOthers = new Set<string>();
     for (const ws of this.ctx.getWebSockets()) {
       if (skip.has(ws) || ws.readyState !== WebSocket.OPEN) continue;
       const meta = ws.deserializeAttachment() as PeerMeta | null;
-      if (meta?.ip) used.add(meta.ip);
+      if (meta?.ip && meta.clientId !== selfClientId) {
+        usedByOthers.add(meta.ip);
+      }
     }
 
-    if (preferredIp && !used.has(preferredIp)) {
+    if (preferredIp && !usedByOthers.has(preferredIp)) {
       return preferredIp;
     }
 
     for (let offset = 0; offset < 241; offset++) {
       const octet = 10 + ((startOctet - 10 + offset) % 241);
       const candidate = `10.66.0.${octet}`;
-      if (!used.has(candidate)) return candidate;
+      if (!usedByOthers.has(candidate)) return candidate;
     }
 
     for (let i = 1; i <= 254; i++) {
       const candidate = `10.66.0.${i}`;
-      if (!used.has(candidate)) return candidate;
+      if (!usedByOthers.has(candidate)) return candidate;
     }
     return null;
   }
 
-  private broadcastPeers(skip: Set<WebSocket> = new Set()): void {
+  private collectUniquePeers(
+    skip: Set<WebSocket> = new Set()
+  ): { sockets: WebSocket[]; peers: Array<{ ip: string; name: string; joinedAt: number }> } {
     const now = Date.now();
     const sockets = this.ctx
       .getWebSockets()
       .filter((ws) => !skip.has(ws) && ws.readyState === WebSocket.OPEN);
 
-    const peers: Array<{ ip: string; name: string; joinedAt: number }> = [];
+    const byIp = new Map<string, { ip: string; name: string; joinedAt: number }>();
 
     for (const ws of sockets) {
       const meta = ws.deserializeAttachment() as PeerMeta | null;
-      if (meta && !isMetaStale(meta, now)) {
-        peers.push({
+      if (!meta || isMetaStale(meta, now)) continue;
+      const existing = byIp.get(meta.ip);
+      if (!existing || meta.joinedAt < existing.joinedAt) {
+        byIp.set(meta.ip, {
           ip: meta.ip,
           name: meta.name,
           joinedAt: meta.joinedAt,
         });
       }
     }
-    peers.sort((a, b) => a.joinedAt - b.joinedAt);
+
+    const peers = Array.from(byIp.values()).sort((a, b) => a.joinedAt - b.joinedAt);
+    return { sockets, peers };
+  }
+
+  private sendPeersToSocket(ws: WebSocket, selfIp: string, skip: Set<WebSocket>): void {
+    const { peers } = this.collectUniquePeers(skip);
+    const payload = encoder.encode(JSON.stringify({ selfIp, peers }));
+    const frame = new Uint8Array(1 + payload.length);
+    frame[0] = MSG_PEERS;
+    frame.set(payload, 1);
+    try {
+      ws.send(frame);
+    } catch {
+      // ignore
+    }
+  }
+
+  private broadcastPeers(skip: Set<WebSocket> = new Set()): void {
+    const now = Date.now();
+    const { sockets, peers } = this.collectUniquePeers(skip);
 
     for (const ws of sockets) {
       const meta = ws.deserializeAttachment() as PeerMeta | null;
@@ -287,7 +363,7 @@ export class LanSwitch extends DurableObject<Env> {
       try {
         ws.send(frame);
       } catch {
-        // Ignore broken sockets; alarm/close cleans them up.
+        // ignore
       }
     }
   }
@@ -298,6 +374,37 @@ export class LanSwitch extends DurableObject<Env> {
       meta.lastSeen = now;
       ws.serializeAttachment(meta);
     }
+  }
+
+  // Pick the freshest (highest lastSeen) open lane for a target IP to deliver packets once without duplication.
+  private pickBestTargetSocket(dstIp: string, excludeWs: WebSocket): WebSocket | null {
+    let bestWs: WebSocket | null = null;
+    let bestSeen = -1;
+    for (const target of this.ctx.getWebSockets()) {
+      if (target === excludeWs || target.readyState !== WebSocket.OPEN) continue;
+      const targetMeta = target.deserializeAttachment() as PeerMeta | null;
+      if (!targetMeta || targetMeta.ip !== dstIp) continue;
+      if (targetMeta.lastSeen > bestSeen) {
+        bestSeen = targetMeta.lastSeen;
+        bestWs = target;
+      }
+    }
+    return bestWs;
+  }
+
+  // For broadcasts, pick the freshest lane per unique destination IP.
+  private pickBestTargetsForBroadcast(senderIp: string, excludeWs: WebSocket): WebSocket[] {
+    const bestByIp = new Map<string, { ws: WebSocket; lastSeen: number }>();
+    for (const target of this.ctx.getWebSockets()) {
+      if (target === excludeWs || target.readyState !== WebSocket.OPEN) continue;
+      const targetMeta = target.deserializeAttachment() as PeerMeta | null;
+      if (!targetMeta || targetMeta.ip === senderIp) continue;
+      const cur = bestByIp.get(targetMeta.ip);
+      if (!cur || targetMeta.lastSeen > cur.lastSeen) {
+        bestByIp.set(targetMeta.ip, { ws: target, lastSeen: targetMeta.lastSeen });
+      }
+    }
+    return Array.from(bestByIp.values()).map((v) => v.ws);
   }
 
   async webSocketMessage(ws: WebSocket, message: ArrayBuffer | string): Promise<void> {
@@ -334,16 +441,12 @@ export class LanSwitch extends DurableObject<Env> {
       if (srcIp !== senderMeta.ip) return;
 
       const dstIp = ipBytesToString(bytes, 1);
-      for (const target of this.ctx.getWebSockets()) {
-        if (target === ws || target.readyState !== WebSocket.OPEN) continue;
-        const targetMeta = target.deserializeAttachment() as PeerMeta | null;
-        if (targetMeta && targetMeta.ip === dstIp) {
-          try {
-            target.send(bytes);
-          } catch {
-            // ignore
-          }
-          break;
+      const target = this.pickBestTargetSocket(dstIp, ws);
+      if (target) {
+        try {
+          target.send(bytes);
+        } catch {
+          // ignore
         }
       }
       return;
@@ -360,46 +463,54 @@ export class LanSwitch extends DurableObject<Env> {
       if (srcIp !== senderMeta.ip) return;
 
       const broadcast = isBroadcastOrMulticast(bytes, 17);
-      const dstIp = broadcast ? "" : ipBytesToString(bytes, 17);
-
-      for (const target of this.ctx.getWebSockets()) {
-        if (target === ws || target.readyState !== WebSocket.OPEN) continue;
-        if (broadcast) {
+      if (broadcast) {
+        for (const target of this.pickBestTargetsForBroadcast(senderMeta.ip, ws)) {
           try {
             target.send(bytes);
           } catch {
             // ignore
           }
-        } else {
-          const targetMeta = target.deserializeAttachment() as PeerMeta | null;
-          if (targetMeta && targetMeta.ip === dstIp) {
-            try {
-              target.send(bytes);
-            } catch {
-              // ignore
-            }
-            break;
+        }
+      } else {
+        const dstIp = ipBytesToString(bytes, 17);
+        const target = this.pickBestTargetSocket(dstIp, ws);
+        if (target) {
+          try {
+            target.send(bytes);
+          } catch {
+            // ignore
           }
         }
       }
     }
   }
 
-  async webSocketClose(ws: WebSocket): Promise<void> {
+  private handleSocketClosed(ws: WebSocket): void {
+    const closedMeta = ws.deserializeAttachment() as PeerMeta | null;
     try {
       ws.close();
     } catch {
       // ignore
+    }
+
+    // Only broadcast peer departure if no other healthy lanes remain for that clientId
+    if (closedMeta?.clientId) {
+      for (const other of this.ctx.getWebSockets()) {
+        if (other === ws || other.readyState !== WebSocket.OPEN) continue;
+        const otherMeta = other.deserializeAttachment() as PeerMeta | null;
+        if (otherMeta?.clientId === closedMeta.clientId) {
+          return;
+        }
+      }
     }
     this.broadcastPeers(new Set([ws]));
   }
 
+  async webSocketClose(ws: WebSocket): Promise<void> {
+    this.handleSocketClosed(ws);
+  }
+
   async webSocketError(ws: WebSocket): Promise<void> {
-    try {
-      ws.close();
-    } catch {
-      // ignore
-    }
-    this.broadcastPeers(new Set([ws]));
+    this.handleSocketClosed(ws);
   }
 }

@@ -2,6 +2,7 @@ package main
 
 import (
 	"net"
+	"strings"
 	"testing"
 )
 
@@ -39,16 +40,20 @@ func TestShouldForwardIPv4(t *testing.T) {
 	}
 }
 
-func TestNormalizeURLs(t *testing.T) {
-	ws, base, err := normalizeURLs("https://lan.imfardad.ir", "MyPC", "cid123", "10.66.0.10")
+func TestParseTargetBaseAndURLs(t *testing.T) {
+	base, explicitPort, err := parseTargetBase("https://lan.imfardad.ir", "MyPC", "cid123", "10.66.0.10")
 	if err != nil {
 		t.Fatalf("unexpected err: %v", err)
 	}
-	if base != "https://lan.imfardad.ir" {
-		t.Fatalf("unexpected base: %s", base)
+	if explicitPort != 0 {
+		t.Fatalf("expected explicitPort 0, got %d", explicitPort)
 	}
-	expectedWS := "wss://lan.imfardad.ir/ws?clientId=cid123&ip=10.66.0.10&name=MyPC"
-	if ws != expectedWS {
-		t.Fatalf("got ws=%s, want %s", ws, expectedWS)
+	ws443 := base.wsURLForPort(443, "connA")
+	if !strings.HasPrefix(ws443, "wss://lan.imfardad.ir/ws?") || !strings.Contains(ws443, "connId=connA") {
+		t.Fatalf("unexpected 443 URL: %s", ws443)
+	}
+	ws8443 := base.wsURLForPort(8443, "connB")
+	if !strings.HasPrefix(ws8443, "wss://lan.imfardad.ir:8443/ws?") || !strings.Contains(ws8443, "connId=connB") {
+		t.Fatalf("unexpected 8443 URL: %s", ws8443)
 	}
 }

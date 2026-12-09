@@ -19,6 +19,8 @@ import (
 	"os/exec"
 	"os/signal"
 	"path/filepath"
+	"sort"
+	"strconv"
 	"strings"
 	"sync"
 	"sync/atomic"
@@ -33,7 +35,7 @@ import (
 var wintunDLL []byte
 
 const (
-	appVersion = "1.3.2"
+	appVersion = "1.4.0"
 
 	msgPacket   = 0x01
 	msgPeers    = 0x02
@@ -45,8 +47,9 @@ const (
 	tunName = "cflan0"
 	tunMTU  = 1420
 
-	readDeadWindow  = 18 * time.Second
-	writeDeadWindow = 8 * time.Second
+	laneReadDeadline  = 10 * time.Second
+	laneWriteDeadline = 6 * time.Second
+	lanePingInterval  = 2500 * time.Millisecond
 
 	ansiReset  = "\033[0m"
 	ansiBold   = "\033[1m"
@@ -57,6 +60,8 @@ const (
 	ansiRed    = "\033[31m"
 	ansiWhite  = "\033[97m"
 )
+
+var defaultMultiPorts = []int{443, 8443, 2053, 2083, 2087, 2096}
 
 type PeerMeta struct {
 	IP       string `json:"ip"`
@@ -74,33 +79,45 @@ type WorkerInfo struct {
 	Colo string `json:"colo"`
 }
 
-type wsSession struct {
-	conn      *websocket.Conn
-	ctrlCh    chan []byte
-	txCh      chan []byte
-	done      chan struct{}
-	closeOnce sync.Once
+type wsLane struct {
+	id           int
+	port         int
+	connID       string
+	conn         *websocket.Conn
+	ctrlCh       chan []byte
+	txCh         chan []byte
+	done         chan struct{}
+	closeOnce    sync.Once
+	createdAt    time.Time
+	lastPongNano atomic.Int64
+	rttMs        atomic.Int64
+	closed       atomic.Bool
 }
 
-func newWSSession(conn *websocket.Conn) *wsSession {
-	s := &wsSession{
-		conn:   conn,
-		ctrlCh: make(chan []byte, 32),
-		txCh:   make(chan []byte, 256),
-		done:   make(chan struct{}),
+func newWSLane(id, port int, connID string, conn *websocket.Conn) *wsLane {
+	l := &wsLane{
+		id:        id,
+		port:      port,
+		connID:    connID,
+		conn:      conn,
+		ctrlCh:    make(chan []byte, 32),
+		txCh:      make(chan []byte, 256),
+		done:      make(chan struct{}),
+		createdAt: time.Now(),
 	}
-	go s.writerLoop()
-	return s
+	l.lastPongNano.Store(time.Now().UnixNano())
+	go l.writerLoop()
+	return l
 }
 
-func (s *wsSession) writerLoop() {
+func (l *wsLane) writerLoop() {
 	for {
 		select {
-		case <-s.done:
+		case <-l.done:
 			return
-		case msg := <-s.ctrlCh:
-			if err := s.writeRaw(msg); err != nil {
-				s.close()
+		case msg := <-l.ctrlCh:
+			if err := l.writeRaw(msg); err != nil {
+				l.close()
 				return
 			}
 			continue
@@ -108,53 +125,67 @@ func (s *wsSession) writerLoop() {
 		}
 
 		select {
-		case <-s.done:
+		case <-l.done:
 			return
-		case msg := <-s.ctrlCh:
-			if err := s.writeRaw(msg); err != nil {
-				s.close()
+		case msg := <-l.ctrlCh:
+			if err := l.writeRaw(msg); err != nil {
+				l.close()
 				return
 			}
-		case msg := <-s.txCh:
-			if err := s.writeRaw(msg); err != nil {
-				s.close()
+		case msg := <-l.txCh:
+			if err := l.writeRaw(msg); err != nil {
+				l.close()
 				return
 			}
 		}
 	}
 }
 
-func (s *wsSession) writeRaw(data []byte) error {
-	_ = s.conn.SetWriteDeadline(time.Now().Add(writeDeadWindow))
-	return s.conn.WriteMessage(websocket.BinaryMessage, data)
+func (l *wsLane) writeRaw(data []byte) error {
+	_ = l.conn.SetWriteDeadline(time.Now().Add(laneWriteDeadline))
+	return l.conn.WriteMessage(websocket.BinaryMessage, data)
 }
 
-func (s *wsSession) sendControl(data []byte) bool {
-	select {
-	case <-s.done:
+func (l *wsLane) sendControl(data []byte) bool {
+	if l.closed.Load() {
 		return false
-	case s.ctrlCh <- data:
+	}
+	select {
+	case <-l.done:
+		return false
+	case l.ctrlCh <- data:
 		return true
 	default:
 		return false
 	}
 }
 
-func (s *wsSession) sendPacket(data []byte) bool {
-	select {
-	case <-s.done:
+func (l *wsLane) sendPacket(data []byte) bool {
+	if l.closed.Load() {
 		return false
-	case s.txCh <- data:
+	}
+	select {
+	case <-l.done:
+		return false
+	case l.txCh <- data:
 		return true
 	default:
 		return false
 	}
 }
 
-func (s *wsSession) close() {
-	s.closeOnce.Do(func() {
-		close(s.done)
-		_ = s.conn.Close()
+func (l *wsLane) isHealthy(nowNano int64) bool {
+	if l.closed.Load() {
+		return false
+	}
+	return nowNano-l.lastPongNano.Load() <= int64(8*time.Second)
+}
+
+func (l *wsLane) close() {
+	l.closeOnce.Do(func() {
+		l.closed.Store(true)
+		close(l.done)
+		_ = l.conn.Close()
 	})
 }
 
@@ -164,8 +195,16 @@ type burstTracker struct {
 	replies map[int64]int64
 }
 
+type laneSnapshot struct {
+	port    int
+	rttMs   int64
+	healthy bool
+	ageSec  int
+}
+
 type AppState struct {
 	mu          sync.RWMutex
+	lanesMu     sync.RWMutex
 	renderMu    sync.Mutex
 	workerURL   string
 	colo        string
@@ -174,9 +213,9 @@ type AppState struct {
 	selfName    string
 	peers       []PeerMeta
 	peerRTT     map[string]int64
-	rttMs       int64
 	statusText  string
 	connectedAt time.Time
+	handovers   atomic.Uint64
 	reconnects  atomic.Uint64
 	logs        []string
 	txPackets   atomic.Uint64
@@ -184,17 +223,18 @@ type AppState struct {
 	txBytes     atomic.Uint64
 	rxBytes     atomic.Uint64
 	droppedTx   atomic.Uint64
-	connected   atomic.Bool
-	activeWS    atomic.Pointer[wsSession]
+	lanes       []*wsLane
+	targetLanes int
 	burst       burstTracker
 }
 
-func newAppState(workerURL, selfName string) *AppState {
+func newAppState(workerURL, selfName string, targetLanes int) *AppState {
 	return &AppState{
-		workerURL:  workerURL,
-		selfName:   selfName,
-		peerRTT:    make(map[string]int64),
-		statusText: "Connecting...",
+		workerURL:   workerURL,
+		selfName:    selfName,
+		peerRTT:     make(map[string]int64),
+		statusText:  "Connecting...",
+		targetLanes: targetLanes,
 	}
 }
 
@@ -216,6 +256,140 @@ func (s *AppState) addLog(line string) {
 		s.logs = s.logs[len(s.logs)-5:]
 	}
 	s.mu.Unlock()
+}
+
+func (s *AppState) addLane(l *wsLane) {
+	s.lanesMu.Lock()
+	s.lanes = append(s.lanes, l)
+	s.lanesMu.Unlock()
+}
+
+func (s *AppState) removeLane(l *wsLane) {
+	s.lanesMu.Lock()
+	filtered := s.lanes[:0]
+	for _, cur := range s.lanes {
+		if cur != l {
+			filtered = append(filtered, cur)
+		}
+	}
+	s.lanes = filtered
+	s.lanesMu.Unlock()
+}
+
+func (s *AppState) laneCount() int {
+	s.lanesMu.RLock()
+	n := len(s.lanes)
+	s.lanesMu.RUnlock()
+	return n
+}
+
+func (s *AppState) activePortsSet() map[int]bool {
+	s.lanesMu.RLock()
+	m := make(map[int]bool, len(s.lanes))
+	for _, l := range s.lanes {
+		if !l.closed.Load() {
+			m[l.port] = true
+		}
+	}
+	s.lanesMu.RUnlock()
+	return m
+}
+
+func (s *AppState) oldestLane() *wsLane {
+	s.lanesMu.RLock()
+	defer s.lanesMu.RUnlock()
+	var oldest *wsLane
+	for _, l := range s.lanes {
+		if l.closed.Load() {
+			continue
+		}
+		if oldest == nil || l.createdAt.Before(oldest.createdAt) {
+			oldest = l
+		}
+	}
+	return oldest
+}
+
+func (s *AppState) pickBestLane() *wsLane {
+	now := time.Now().UnixNano()
+	s.lanesMu.RLock()
+	defer s.lanesMu.RUnlock()
+
+	var bestHealthy *wsLane
+	var bestHealthyRTT int64 = 1<<62 - 1
+	var fallbackOpen *wsLane
+
+	for _, l := range s.lanes {
+		if l.closed.Load() {
+			continue
+		}
+		if fallbackOpen == nil {
+			fallbackOpen = l
+		}
+		if !l.isHealthy(now) {
+			continue
+		}
+		rtt := l.rttMs.Load()
+		score := rtt
+		if score <= 0 {
+			score = 500
+		}
+		if bestHealthy == nil || score < bestHealthyRTT {
+			bestHealthy = l
+			bestHealthyRTT = score
+		}
+	}
+	if bestHealthy != nil {
+		return bestHealthy
+	}
+	return fallbackOpen
+}
+
+func (s *AppState) closeAllLanes() {
+	s.lanesMu.Lock()
+	lanes := make([]*wsLane, len(s.lanes))
+	copy(lanes, s.lanes)
+	s.lanes = nil
+	s.lanesMu.Unlock()
+	for _, l := range lanes {
+		l.close()
+	}
+}
+
+func (s *AppState) snapshotLanes() (snaps []laneSnapshot, bestRTT int64, online bool) {
+	now := time.Now().UnixNano()
+	s.lanesMu.RLock()
+	snaps = make([]laneSnapshot, 0, len(s.lanes))
+	for _, l := range s.lanes {
+		if l.closed.Load() {
+			continue
+		}
+		h := l.isHealthy(now)
+		rtt := l.rttMs.Load()
+		if h {
+			online = true
+			if rtt > 0 && (bestRTT == 0 || rtt < bestRTT) {
+				bestRTT = rtt
+			}
+		}
+		snaps = append(snaps, laneSnapshot{
+			port:    l.port,
+			rttMs:   rtt,
+			healthy: h,
+			ageSec:  int(time.Since(l.createdAt).Seconds()),
+		})
+	}
+	s.lanesMu.RUnlock()
+	sort.Slice(snaps, func(i, j int) bool {
+		return snaps[i].port < snaps[j].port
+	})
+	return snaps, bestRTT, online
+}
+
+func randomHex(nBytes int) string {
+	b := make([]byte, nBytes)
+	_, _ = rand.Read(b)
+	return hex.EncodeToString(b)
 }
 
 func isAdmin() bool {
@@ -244,9 +418,7 @@ func ensureWintunDLL() error {
 func getOrCreateClientID() string {
 	home, err := os.UserHomeDir()
 	if err != nil {
-		b := make([]byte, 8)
-		_, _ = rand.Read(b)
-		return hex.EncodeToString(b)
+		return randomHex(8)
 	}
 	dir := filepath.Join(home, ".cflan")
 	idFile := filepath.Join(dir, "client_id")
@@ -256,9 +428,7 @@ func getOrCreateClientID() string {
 			return id
 		}
 	}
-	b := make([]byte, 12)
-	_, _ = rand.Read(b)
-	id := hex.EncodeToString(b)
+	id := randomHex(12)
 	_ = os.MkdirAll(dir, 0700)
 	_ = os.WriteFile(idFile, []byte(id), 0600)
 	return id
@@ -285,36 +455,113 @@ func configureWindowsIP(ifaceName, ip string) error {
 	return nil
 }
 
-func normalizeURLs(raw, deviceName, clientID, preferredIP string) (wsURL string, httpBase string, err error) {
+type urlBase struct {
+	wsScheme   string
+	httpScheme string
+	hostname   string
+	path       string
+	deviceName string
+	clientID   string
+	prefIP     string
+}
+
+func parseTargetBase(raw, deviceName, clientID, preferredIP string) (urlBase, int, error) {
 	raw = strings.TrimSpace(raw)
 	if !strings.Contains(raw, "://") {
 		raw = "https://" + raw
 	}
 	u, err := url.Parse(raw)
 	if err != nil {
-		return "", "", err
+		return urlBase{}, 0, err
 	}
+	var wsScheme, httpScheme string
+	defaultPort := 443
 	switch u.Scheme {
 	case "https", "wss":
-		httpBase = "https://" + u.Host
-		u.Scheme = "wss"
+		wsScheme = "wss"
+		httpScheme = "https"
+		defaultPort = 443
 	case "http", "ws":
-		httpBase = "http://" + u.Host
-		u.Scheme = "ws"
+		wsScheme = "ws"
+		httpScheme = "http"
+		defaultPort = 80
 	default:
-		return "", "", fmt.Errorf("unsupported URL scheme: %s", u.Scheme)
+		return urlBase{}, 0, fmt.Errorf("unsupported URL scheme: %s", u.Scheme)
 	}
-	if u.Path == "" || u.Path == "/" {
-		u.Path = "/ws"
+	explicitPort := 0
+	if p := u.Port(); p != "" {
+		parsed, err := strconv.Atoi(p)
+		if err != nil || parsed <= 0 || parsed > 65535 {
+			return urlBase{}, 0, fmt.Errorf("invalid port: %s", p)
+		}
+		explicitPort = parsed
+	} else {
+		explicitPort = 0
+		_ = defaultPort
 	}
-	q := u.Query()
-	q.Set("name", deviceName)
-	q.Set("clientId", clientID)
-	if preferredIP != "" {
-		q.Set("ip", preferredIP)
+	path := u.Path
+	if path == "" || path == "/" {
+		path = "/ws"
 	}
-	u.RawQuery = q.Encode()
-	return u.String(), httpBase, nil
+	return urlBase{
+		wsScheme:   wsScheme,
+		httpScheme: httpScheme,
+		hostname:   u.Hostname(),
+		path:       path,
+		deviceName: deviceName,
+		clientID:   clientID,
+		prefIP:     preferredIP,
+	}, explicitPort, nil
+}
+
+func (b urlBase) wsURLForPort(port int, connID string) string {
+	hostPort := b.hostname
+	if (b.wsScheme == "wss" && port != 443) || (b.wsScheme == "ws" && port != 80) {
+		hostPort = net.JoinHostPort(b.hostname, strconv.Itoa(port))
+	}
+	q := url.Values{}
+	q.Set("name", b.deviceName)
+	q.Set("clientId", b.clientID)
+	q.Set("connId", connID)
+	if b.prefIP != "" {
+		q.Set("ip", b.prefIP)
+	}
+	u := url.URL{
+		Scheme:   b.wsScheme,
+		Host:     hostPort,
+		Path:     b.path,
+		RawQuery: q.Encode(),
+	}
+	return u.String()
+}
+
+func (b urlBase) httpBaseForPort(port int) string {
+	hostPort := b.hostname
+	if (b.httpScheme == "https" && port != 443) || (b.httpScheme == "http" && port != 80) {
+		hostPort = net.JoinHostPort(b.hostname, strconv.Itoa(port))
+	}
+	return fmt.Sprintf("%s://%s", b.httpScheme, hostPort)
+}
+
+func parsePortList(raw string, fallback []int) []int {
+	raw = strings.TrimSpace(raw)
+	if raw == "" {
+		return fallback
+	}
+	parts := strings.Split(raw, ",")
+	out := make([]int, 0, len(parts))
+	seen := make(map[int]bool)
+	for _, p := range parts {
+		n, err := strconv.Atoi(strings.TrimSpace(p))
+		if err == nil && n > 0 && n <= 65535 && !seen[n] {
+			seen[n] = true
+			out = append(out, n)
+		}
+	}
+	if len(out) == 0 {
+		return fallback
+	}
+	return out
 }
 
 func fetchWorkerColo(httpBase string) string {
@@ -439,14 +686,16 @@ func renderUI(state *AppState) {
 	state.renderMu.Lock()
 	defer state.renderMu.Unlock()
 
+	snaps, bestRTT, online := state.snapshotLanes()
+
 	state.mu.RLock()
 	selfIP := state.selfIP
 	selfName := state.selfName
 	workerURL := state.workerURL
 	colo := state.colo
-	rtt := state.rttMs
 	statusText := state.statusText
 	connAt := state.connectedAt
+	targetLanes := state.targetLanes
 	peers := make([]PeerMeta, len(state.peers))
 	copy(peers, state.peers)
 	peerRTT := make(map[string]int64, len(state.peerRTT))
@@ -459,7 +708,7 @@ func renderUI(state *AppState) {
 
 	var badge string
 	uptime := "--"
-	if state.connected.Load() {
+	if online {
 		badge = ansiGreen + ansiBold + "● ONLINE" + ansiReset
 		if !connAt.IsZero() {
 			uptime = formatDuration(time.Since(connAt))
@@ -474,24 +723,45 @@ func renderUI(state *AppState) {
 	}
 
 	var estPeer string
-	if rtt > 0 {
-		estPeer = fmt.Sprintf("  %s(est. P2P: ~%d ms)%s", ansiDim, rtt*2, ansiReset)
+	if bestRTT > 0 {
+		estPeer = fmt.Sprintf("  %s(est. P2P: ~%d ms)%s", ansiDim, bestRTT*2, ansiReset)
+	}
+
+	laneChips := make([]string, 0, len(snaps))
+	healthyCount := 0
+	for _, sn := range snaps {
+		if sn.healthy {
+			healthyCount++
+			ms := "--"
+			if sn.rttMs > 0 {
+				ms = fmt.Sprintf("%dms", sn.rttMs)
+			}
+			laneChips = append(laneChips, fmt.Sprintf("%s●%s :%d %s(%s)%s", ansiGreen, ansiReset, sn.port, ansiDim, ms, ansiReset))
+		} else {
+			laneChips = append(laneChips, fmt.Sprintf("%s◌%s :%d", ansiYellow, ansiReset, sn.port))
+		}
+	}
+	lanesLine := ansiDim + "none" + ansiReset
+	if len(laneChips) > 0 {
+		lanesLine = strings.Join(laneChips, "  │  ")
 	}
 
 	var out bytes.Buffer
 	out.WriteString("\033[H\033[2J")
 	out.WriteString(fmt.Sprintf("%s╭────────────────────────────────────────────────────────────────────╮%s\n", ansiCyan, ansiReset))
-	out.WriteString(fmt.Sprintf("  %s⚡ cflan v%s%s  ─  Cloudflare Workers Virtual LAN   [%s]\n",
+	out.WriteString(fmt.Sprintf("  %s⚡ cflan v%s%s  ─  Multi-Port Virtual LAN         [%s]\n",
 		ansiBold+ansiWhite, appVersion, ansiReset, badge))
 	out.WriteString(fmt.Sprintf("%s├────────────────────────────────────────────────────────────────────┤%s\n", ansiCyan, ansiReset))
 	out.WriteString(fmt.Sprintf("  %sWorker      :%s %s%s\n", ansiDim, ansiReset, workerURL, coloInfo))
+	out.WriteString(fmt.Sprintf("  %sLanes (%d/%d) :%s %s\n", ansiDim, healthyCount, targetLanes, ansiReset, lanesLine))
 	out.WriteString(fmt.Sprintf("  %sDevice      :%s %s  %s│%s  %sAdapter:%s %s (%s/24)\n",
 		ansiDim, ansiReset, selfName, ansiDim, ansiReset, ansiDim, ansiReset, tunName, selfIP))
-	out.WriteString(fmt.Sprintf("  %sYour LAN IP :%s %s%s%s  %s│%s  %sUptime:%s %s  %s│%s  %sReconnects:%s %d\n",
+	out.WriteString(fmt.Sprintf("  %sYour LAN IP :%s %s%s%s  %s│%s  %sUptime:%s %s  %s│%s  %sHandovers:%s %d  %s│%s %sDrops:%s %d\n",
 		ansiDim, ansiReset, ansiBold+ansiGreen, selfIP, ansiReset,
 		ansiDim, ansiReset, ansiDim, ansiReset, uptime,
+		ansiDim, ansiReset, ansiDim, ansiReset, state.handovers.Load(),
 		ansiDim, ansiReset, ansiDim, ansiReset, state.reconnects.Load()))
-	out.WriteString(fmt.Sprintf("  %sWorker Ping :%s %s%s\n", ansiDim, ansiReset, colorPingPadded(rtt, 10), estPeer))
+	out.WriteString(fmt.Sprintf("  %sBest Ping   :%s %s%s\n", ansiDim, ansiReset, colorPingPadded(bestRTT, 10), estPeer))
 	out.WriteString(fmt.Sprintf("  %sTraffic     :%s TX %s (%d pkts)  %s│%s  RX %s (%d pkts)\n",
 		ansiDim, ansiReset,
 		formatBytes(state.txBytes.Load()), state.txPackets.Load(),
@@ -518,7 +788,7 @@ func renderUI(state *AppState) {
 	}
 
 	out.WriteString(fmt.Sprintf("%s├────────────────────────────────────────────────────────────────────┤%s\n", ansiCyan, ansiReset))
-	out.WriteString(fmt.Sprintf("  %sHotkeys:%s %s[P]%s Ping All  %s[1-9]%s Ping #  %s[C]%s Copy IP  %s[R]%s Reconnect  %s[Q]%s Quit\n",
+	out.WriteString(fmt.Sprintf("  %sHotkeys:%s %s[P]%s Ping All  %s[1-9]%s Ping #  %s[C]%s Copy IP  %s[R]%s Rotate Port  %s[Q]%s Quit\n",
 		ansiDim, ansiReset,
 		ansiBold+ansiCyan, ansiReset,
 		ansiBold+ansiCyan, ansiReset,
@@ -552,8 +822,8 @@ func buildPeerPingFrame(msgType byte, dstIPStr, srcIPStr string, ts int64) ([]by
 }
 
 func pingAllPeers(state *AppState) {
-	sess := state.activeWS.Load()
-	if sess == nil {
+	lane := state.pickBestLane()
+	if lane == nil {
 		return
 	}
 	state.mu.RLock()
@@ -567,15 +837,14 @@ func pingAllPeers(state *AppState) {
 			continue
 		}
 		if frame, ok := buildPeerPingFrame(msgPeerPing, p.IP, selfIP, time.Now().UnixNano()); ok {
-			sess.sendControl(frame)
+			lane.sendControl(frame)
 		}
 	}
 }
 
 func pingSpecificPeer(state *AppState, index int) {
-	sess := state.activeWS.Load()
-	if sess == nil {
-		state.addLog("Cannot ping: not connected")
+	if state.pickBestLane() == nil {
+		state.addLog("Cannot ping: no active lanes")
 		renderUI(state)
 		return
 	}
@@ -607,14 +876,14 @@ func pingSpecificPeer(state *AppState, index int) {
 		state.burst.mu.Unlock()
 
 		for i := 0; i < count; i++ {
-			s := state.activeWS.Load()
-			if s == nil {
+			l := state.pickBestLane()
+			if l == nil {
 				break
 			}
 			ts := time.Now().UnixNano()
 			sentTokens = append(sentTokens, ts)
 			if frame, ok := buildPeerPingFrame(msgPeerPing, target.IP, selfIP, ts); ok {
-				s.sendControl(frame)
+				l.sendControl(frame)
 			}
 			time.Sleep(250 * time.Millisecond)
 		}
@@ -662,6 +931,9 @@ func main() {
 	passFlag := flag.String("password", "", "Virtual LAN room password")
 	nameFlag := flag.String("name", "", "Device name shown to peers")
 	ipFlag := flag.String("ip", "", "Optional static LAN IP (e.g. 10.66.0.10)")
+	portsFlag := flag.String("ports", "", "Comma-separated HTTPS ports (default 443,8443,2053,2083,2087,2096)")
+	lanesFlag := flag.Int("lanes", 3, "Concurrent WebSocket lanes across ports (1-5)")
+	handoverFlag := flag.Int("handover", 15, "Seamless port handover interval in seconds (0 to disable)")
 	resetFlag := flag.Bool("reset", false, "Clear stale sessions in the room before connecting")
 	flag.Parse()
 
@@ -678,6 +950,14 @@ func main() {
 		os.Exit(1)
 	}
 
+	targetLanes := *lanesFlag
+	if targetLanes < 1 {
+		targetLanes = 1
+	} else if targetLanes > 5 {
+		targetLanes = 5
+	}
+	handoverSec := *handoverFlag
+
 	hostname, _ := os.Hostname()
 	if hostname == "" {
 		hostname = "Windows-PC"
@@ -691,28 +971,59 @@ func main() {
 	rawURL := promptIfEmpty(*urlFlag, "Worker URL (e.g. https://lan.yourdomain.com)")
 	password := promptIfEmpty(*passFlag, "Room Password")
 
-	wsURL, httpBase, err := normalizeURLs(rawURL, deviceName, clientID, strings.TrimSpace(*ipFlag))
+	targetBase, explicitPort, err := parseTargetBase(rawURL, deviceName, clientID, strings.TrimSpace(*ipFlag))
 	if err != nil {
 		fmt.Fprintf(os.Stderr, "%s[!] Invalid Worker URL: %v%s\n", ansiRed, err, ansiReset)
 		pauseBeforeExit()
 		os.Exit(1)
 	}
 
+	var portPool []int
+	if explicitPort > 0 {
+		portPool = []int{explicitPort}
+	} else if targetBase.wsScheme == "ws" {
+		portPool = []int{80}
+	} else {
+		portPool = parsePortList(*portsFlag, defaultMultiPorts)
+	}
+
+	var portIdxMu sync.Mutex
+	var portCursor int
+	pickNextPort := func(avoid map[int]bool) int {
+		portIdxMu.Lock()
+		defer portIdxMu.Unlock()
+		for i := 0; i < len(portPool); i++ {
+			p := portPool[(portCursor+i)%len(portPool)]
+			if !avoid[p] {
+				portCursor = (portCursor + i + 1) % len(portPool)
+				return p
+			}
+		}
+		p := portPool[portCursor%len(portPool)]
+		portCursor = (portCursor + 1) % len(portPool)
+		return p
+	}
+
+	httpBase := targetBase.httpBaseForPort(portPool[0])
 	if *resetFlag {
 		fmt.Println("[*] Resetting room sessions...")
 		_ = resetWorkerRoom(httpBase, password)
 	}
 
-	state := newAppState(httpBase, deviceName)
+	state := newAppState(httpBase, deviceName, targetLanes)
 	state.colo = fetchWorkerColo(httpBase)
 
 	dialHeaders := http.Header{}
 	dialHeaders.Set("Authorization", "Bearer "+password)
 	dialer := websocket.Dialer{
-		HandshakeTimeout: 10 * time.Second,
+		HandshakeTimeout: 8 * time.Second,
 	}
 
-	connectOnce := func() (*wsSession, PeersPayload, int, error) {
+	var laneSeq atomic.Int64
+
+	dialLane := func(port int) (*wsLane, PeersPayload, int, error) {
+		connID := randomHex(6)
+		wsURL := targetBase.wsURLForPort(port, connID)
 		conn, resp, err := dialer.Dial(wsURL, dialHeaders)
 		if err != nil {
 			code := 0
@@ -721,7 +1032,7 @@ func main() {
 			}
 			return nil, PeersPayload{}, code, err
 		}
-		_ = conn.SetReadDeadline(time.Now().Add(readDeadWindow))
+		_ = conn.SetReadDeadline(time.Now().Add(laneReadDeadline))
 
 		for {
 			msgType, data, err := conn.ReadMessage()
@@ -735,18 +1046,33 @@ func main() {
 					_ = conn.Close()
 					return nil, PeersPayload{}, 0, err
 				}
-				return newWSSession(conn), initPayload, 200, nil
+				id := int(laneSeq.Add(1))
+				lane := newWSLane(id, port, connID, conn)
+				return lane, initPayload, 200, nil
 			}
 		}
 	}
 
+	// Connect initial primary lane (try ports in pool until one connects)
 	fmt.Printf("[*] Connecting to %s ...\n", httpBase)
-	firstSess, initPayload, statusCode, err := connectOnce()
-	if err != nil {
-		if statusCode == 401 || statusCode == 403 {
-			fmt.Fprintf(os.Stderr, "%s[!] Authentication failed (HTTP %d): invalid room password.%s\n", ansiRed, statusCode, ansiReset)
+	var firstLane *wsLane
+	var initPayload PeersPayload
+	var firstCode int
+	var firstErr error
+	for _, p := range portPool {
+		firstLane, initPayload, firstCode, firstErr = dialLane(p)
+		if firstErr == nil {
+			break
+		}
+		if firstCode == 401 || firstCode == 403 {
+			break
+		}
+	}
+	if firstErr != nil {
+		if firstCode == 401 || firstCode == 403 {
+			fmt.Fprintf(os.Stderr, "%s[!] Authentication failed (HTTP %d): invalid room password.%s\n", ansiRed, firstCode, ansiReset)
 		} else {
-			fmt.Fprintf(os.Stderr, "%s[!] Connection failed: %v%s\n", ansiRed, err, ansiReset)
+			fmt.Fprintf(os.Stderr, "%s[!] Connection failed: %v%s\n", ansiRed, firstErr, ansiReset)
 		}
 		pauseBeforeExit()
 		os.Exit(1)
@@ -755,14 +1081,14 @@ func main() {
 	fmt.Printf("[*] Assigned static virtual IP: %s. Initializing Wintun adapter %s...\n", initPayload.SelfIP, tunName)
 	dev, err := tun.CreateTUN(tunName, tunMTU)
 	if err != nil {
-		firstSess.close()
+		firstLane.close()
 		fmt.Fprintf(os.Stderr, "%s[!] Failed to create Wintun adapter: %v%s\n", ansiRed, err, ansiReset)
 		pauseBeforeExit()
 		os.Exit(1)
 	}
 
 	if err := configureWindowsIP(tunName, initPayload.SelfIP); err != nil {
-		firstSess.close()
+		firstLane.close()
 		_ = dev.Close()
 		fmt.Fprintf(os.Stderr, "%s[!] %v%s\n", ansiRed, err, ansiReset)
 		pauseBeforeExit()
@@ -772,18 +1098,15 @@ func main() {
 	state.setSelfIP(initPayload.SelfIP)
 	state.peers = initPayload.Peers
 	state.connectedAt = time.Now()
-	state.connected.Store(true)
-	state.activeWS.Store(firstSess)
-	state.addLog(fmt.Sprintf("Connected as %s (%s)", deviceName, initPayload.SelfIP))
+	state.statusText = "ONLINE"
+	state.addLane(firstLane)
+	state.addLog(fmt.Sprintf("Connected on :%d as %s (%s)", firstLane.port, deviceName, initPayload.SelfIP))
 
 	stopCh := make(chan struct{})
 	var stopOnce sync.Once
 	shutdown := func() {
 		stopOnce.Do(func() {
-			state.connected.Store(false)
-			if s := state.activeWS.Swap(nil); s != nil {
-				s.close()
-			}
+			state.closeAllLanes()
 			close(stopCh)
 			_ = dev.Close()
 		})
@@ -796,14 +1119,326 @@ func main() {
 		shutdown()
 	}()
 
-	forceReconnectCh := make(chan struct{}, 1)
-	triggerReconnect := func() {
-		select {
-		case forceReconnectCh <- struct{}{}:
-		default:
+	var authFatal atomic.Bool
+
+	// Start read + heartbeat loops for a lane
+	startLane := func(lane *wsLane) {
+		const offset = 16
+		writeBuf := make([]byte, offset+tunMTU+128)
+		laneDone := make(chan struct{})
+
+		// Per-lane heartbeat
+		go func() {
+			ticker := time.NewTicker(lanePingInterval)
+			defer ticker.Stop()
+
+			pf0 := make([]byte, 9)
+			pf0[0] = msgPing
+			binary.BigEndian.PutUint64(pf0[1:9], uint64(time.Now().UnixNano()))
+			lane.sendControl(pf0)
+
+			for {
+				select {
+				case <-stopCh:
+					return
+				case <-laneDone:
+					return
+				case <-ticker.C:
+					pf := make([]byte, 9)
+					pf[0] = msgPing
+					binary.BigEndian.PutUint64(pf[1:9], uint64(time.Now().UnixNano()))
+					if !lane.sendControl(pf) {
+						lane.close()
+						return
+					}
+				}
+			}
+		}()
+
+		// Per-lane reader
+		go func() {
+			defer func() {
+				close(laneDone)
+				lane.close()
+				state.removeLane(lane)
+				if state.laneCount() == 0 {
+					select {
+					case <-stopCh:
+					default:
+						state.reconnects.Add(1)
+						state.mu.Lock()
+						state.statusText = "RECONNECTING..."
+						state.mu.Unlock()
+						state.addLog(fmt.Sprintf("All lanes dropped (last :%d). Reconnecting...", lane.port))
+						renderUI(state)
+					}
+				}
+			}()
+
+			for {
+				_ = lane.conn.SetReadDeadline(time.Now().Add(laneReadDeadline))
+				msgType, data, err := lane.conn.ReadMessage()
+				if err != nil {
+					return
+				}
+				lane.lastPongNano.Store(time.Now().UnixNano())
+
+				if msgType != websocket.BinaryMessage || len(data) < 2 {
+					continue
+				}
+				switch data[0] {
+				case msgPacket:
+					pkt := data[1:]
+					if len(pkt) > tunMTU+64 {
+						continue
+					}
+					copy(writeBuf[offset:], pkt)
+					if _, err := dev.Write([][]byte{writeBuf[:offset+len(pkt)]}, offset); err != nil {
+						shutdown()
+						return
+					}
+					state.rxPackets.Add(1)
+					state.rxBytes.Add(uint64(len(pkt)))
+				case msgPeers:
+					var payload PeersPayload
+					if err := json.Unmarshal(data[1:], &payload); err == nil {
+						state.mu.Lock()
+						prevIP := state.selfIP
+						prevCount := len(state.peers)
+						state.selfIP = payload.SelfIP
+						if ip4 := net.ParseIP(payload.SelfIP).To4(); ip4 != nil {
+							copy(state.selfIP4[:], ip4)
+						}
+						state.peers = payload.Peers
+						state.mu.Unlock()
+
+						if payload.SelfIP != prevIP && payload.SelfIP != "" {
+							_ = configureWindowsIP(tunName, payload.SelfIP)
+							state.addLog(fmt.Sprintf("Virtual IP updated to %s", payload.SelfIP))
+						} else if len(payload.Peers) != prevCount {
+							state.addLog(fmt.Sprintf("Peers online: %d", len(payload.Peers)))
+						}
+						renderUI(state)
+					}
+				case msgPong:
+					if len(data) == 9 {
+						sentNs := int64(binary.BigEndian.Uint64(data[1:9]))
+						rtt := time.Since(time.Unix(0, sentNs)).Milliseconds()
+						if rtt < 1 {
+							rtt = 1
+						}
+						lane.rttMs.Store(rtt)
+					}
+				case msgPeerPing:
+					if len(data) == 17 {
+						reply := make([]byte, 17)
+						reply[0] = msgPeerPong
+						copy(reply[1:5], data[5:9])
+						copy(reply[5:9], data[1:5])
+						copy(reply[9:17], data[9:17])
+						lane.sendControl(reply)
+					}
+				case msgPeerPong:
+					if len(data) == 17 {
+						responderIP := net.IPv4(data[5], data[6], data[7], data[8]).String()
+						sentNs := int64(binary.BigEndian.Uint64(data[9:17]))
+						rtt := time.Since(time.Unix(0, sentNs)).Milliseconds()
+						if rtt < 1 {
+							rtt = 1
+						}
+						state.mu.Lock()
+						state.peerRTT[responderIP] = rtt
+						state.mu.Unlock()
+
+						state.burst.mu.Lock()
+						if state.burst.active && state.burst.replies != nil {
+							state.burst.replies[sentNs] = rtt
+						}
+						state.burst.mu.Unlock()
+					}
+				}
+			}
+		}()
+	}
+
+	startLane(firstLane)
+
+	performHandover := func(reason string) {
+		avoid := state.activePortsSet()
+		newPort := pickNextPort(avoid)
+		old := state.oldestLane()
+
+		newLane, payload, code, err := dialLane(newPort)
+		if err != nil {
+			if code == 401 || code == 403 {
+				authFatal.Store(true)
+				shutdown()
+				return
+			}
+			state.addLog(fmt.Sprintf("Handover to :%d failed (%v)", newPort, err))
+			return
+		}
+
+		if payload.SelfIP != "" && payload.SelfIP != state.selfIP {
+			state.setSelfIP(payload.SelfIP)
+			_ = configureWindowsIP(tunName, payload.SelfIP)
+		}
+
+		state.addLane(newLane)
+		startLane(newLane)
+
+		// Let new lane send initial ping & verify before retiring old lane
+		time.Sleep(400 * time.Millisecond)
+		if old != nil && state.laneCount() > 1 {
+			oldPort := old.port
+			old.close()
+			state.removeLane(old)
+			state.handovers.Add(1)
+			state.addLog(fmt.Sprintf("%s: :%d -> :%d (seamless)", reason, oldPort, newPort))
 		}
 	}
 
+	// Lane Maintainer: keeps targetLanes active at all times
+	var dialMu sync.Mutex
+	go func() {
+		ticker := time.NewTicker(1200 * time.Millisecond)
+		defer ticker.Stop()
+
+		// Fill remaining initial lanes immediately
+		for i := 1; i < targetLanes; i++ {
+			select {
+			case <-stopCh:
+				return
+			default:
+			}
+			avoid := state.activePortsSet()
+			p := pickNextPort(avoid)
+			if lane, payload, code, err := dialLane(p); err == nil {
+				state.mu.Lock()
+				state.peers = payload.Peers
+				state.mu.Unlock()
+				state.addLane(lane)
+				startLane(lane)
+			} else if code == 401 || code == 403 {
+				authFatal.Store(true)
+				shutdown()
+				return
+			}
+		}
+
+		for {
+			select {
+			case <-stopCh:
+				return
+			case <-ticker.C:
+				if state.laneCount() >= targetLanes {
+					continue
+				}
+				dialMu.Lock()
+				for state.laneCount() < targetLanes {
+					select {
+					case <-stopCh:
+						dialMu.Unlock()
+						return
+					default:
+					}
+					avoid := state.activePortsSet()
+					p := pickNextPort(avoid)
+					wasEmpty := state.laneCount() == 0
+					lane, payload, code, err := dialLane(p)
+					if err != nil {
+						if code == 401 || code == 403 {
+							authFatal.Store(true)
+							dialMu.Unlock()
+							shutdown()
+							return
+						}
+						break
+					}
+					state.mu.Lock()
+					state.peers = payload.Peers
+					if wasEmpty {
+						state.connectedAt = time.Now()
+						state.statusText = "ONLINE"
+					}
+					state.mu.Unlock()
+					state.addLane(lane)
+					startLane(lane)
+					if wasEmpty {
+						state.addLog(fmt.Sprintf("Restored connection on :%d (%s)", lane.port, payload.SelfIP))
+					} else {
+						state.addLog(fmt.Sprintf("Added backup lane on :%d", lane.port))
+					}
+				}
+				dialMu.Unlock()
+			}
+		}
+	}()
+
+	// Seamless Handover Loop: proactively rotates oldest lane onto a fresh port
+	manualRotateCh := make(chan struct{}, 1)
+	if handoverSec > 0 {
+		go func() {
+			ticker := time.NewTicker(time.Duration(handoverSec) * time.Second)
+			defer ticker.Stop()
+			for {
+				select {
+				case <-stopCh:
+					return
+				case <-manualRotateCh:
+					dialMu.Lock()
+					performHandover("Manual rotate")
+					dialMu.Unlock()
+					renderUI(state)
+				case <-ticker.C:
+					if state.laneCount() < targetLanes {
+						continue
+					}
+					old := state.oldestLane()
+					if old == nil || time.Since(old.createdAt) < time.Duration(handoverSec)*time.Second {
+						continue
+					}
+					dialMu.Lock()
+					performHandover("Handover")
+					dialMu.Unlock()
+				}
+			}
+		}()
+	} else {
+		go func() {
+			for {
+				select {
+				case <-stopCh:
+					return
+				case <-manualRotateCh:
+					dialMu.Lock()
+					performHandover("Manual rotate")
+					dialMu.Unlock()
+					renderUI(state)
+				}
+			}
+		}()
+	}
+
+	// Peer ping + UI refresh loop
+	go func() {
+		uiTicker := time.NewTicker(2 * time.Second)
+		peerTicker := time.NewTicker(3 * time.Second)
+		defer uiTicker.Stop()
+		defer peerTicker.Stop()
+		for {
+			select {
+			case <-stopCh:
+				return
+			case <-uiTicker.C:
+				renderUI(state)
+			case <-peerTicker.C:
+				pingAllPeers(state)
+			}
+		}
+	}()
+
+	// Interactive hotkeys
 	restoreConsole := enableSingleKeyInput()
 	defer restoreConsole()
 	go func() {
@@ -838,11 +1473,11 @@ func main() {
 				}
 				renderUI(state)
 			case ch == 'r' || ch == 'R':
-				state.addLog("Manual reconnect requested...")
-				if s := state.activeWS.Load(); s != nil {
-					s.close()
+				state.addLog("Rotating oldest lane onto fresh port...")
+				select {
+				case manualRotateCh <- struct{}{}:
+				default:
 				}
-				triggerReconnect()
 				renderUI(state)
 			case ch >= '1' && ch <= '9':
 				pingSpecificPeer(state, int(ch-'1'))
@@ -850,7 +1485,7 @@ func main() {
 		}
 	}()
 
-	// Goroutine 1: Read IP packets from Wintun -> queue to active WebSocket
+	// Wintun packet reader -> sends via healthiest active lane
 	go func() {
 		const offset = 16
 		bufs := [][]byte{make([]byte, offset+tunMTU+64)}
@@ -869,8 +1504,8 @@ func main() {
 				shutdown()
 				return
 			}
-			sess := state.activeWS.Load()
-			if sess == nil {
+			lane := state.pickBestLane()
+			if lane == nil {
 				continue
 			}
 			state.mu.RLock()
@@ -889,7 +1524,7 @@ func main() {
 				frame := make([]byte, 1+pktLen)
 				frame[0] = msgPacket
 				copy(frame[1:], pkt)
-				if sess.sendPacket(frame) {
+				if lane.sendPacket(frame) {
 					state.txPackets.Add(1)
 					state.txBytes.Add(uint64(pktLen))
 				} else {
@@ -899,205 +1534,12 @@ func main() {
 		}
 	}()
 
-	runSessionLoop := func(sess *wsSession) error {
-		const offset = 16
-		writeBuf := make([]byte, offset+tunMTU+128)
-		sessionDone := make(chan struct{})
-		defer close(sessionDone)
-
-		go func() {
-			hbTicker := time.NewTicker(2 * time.Second)
-			peerTicker := time.NewTicker(3 * time.Second)
-			defer hbTicker.Stop()
-			defer peerTicker.Stop()
-
-			pf0 := make([]byte, 9)
-			pf0[0] = msgPing
-			binary.BigEndian.PutUint64(pf0[1:9], uint64(time.Now().UnixNano()))
-			sess.sendControl(pf0)
-			pingAllPeers(state)
-
-			for {
-				select {
-				case <-stopCh:
-					return
-				case <-sessionDone:
-					return
-				case <-forceReconnectCh:
-					sess.close()
-					return
-				case <-hbTicker.C:
-					pf := make([]byte, 9)
-					pf[0] = msgPing
-					binary.BigEndian.PutUint64(pf[1:9], uint64(time.Now().UnixNano()))
-					if !sess.sendControl(pf) {
-						sess.close()
-						return
-					}
-					renderUI(state)
-				case <-peerTicker.C:
-					pingAllPeers(state)
-				}
-			}
-		}()
-
-		for {
-			_ = sess.conn.SetReadDeadline(time.Now().Add(readDeadWindow))
-			msgType, data, err := sess.conn.ReadMessage()
-			if err != nil {
-				return err
-			}
-			if msgType != websocket.BinaryMessage || len(data) < 2 {
-				continue
-			}
-			switch data[0] {
-			case msgPacket:
-				pkt := data[1:]
-				if len(pkt) > tunMTU+64 {
-					continue
-				}
-				copy(writeBuf[offset:], pkt)
-				if _, err := dev.Write([][]byte{writeBuf[:offset+len(pkt)]}, offset); err != nil {
-					return fmt.Errorf("adapter write failed: %w", err)
-				}
-				state.rxPackets.Add(1)
-				state.rxBytes.Add(uint64(len(pkt)))
-			case msgPeers:
-				var payload PeersPayload
-				if err := json.Unmarshal(data[1:], &payload); err == nil {
-					state.mu.Lock()
-					prevIP := state.selfIP
-					prevCount := len(state.peers)
-					state.selfIP = payload.SelfIP
-					if ip4 := net.ParseIP(payload.SelfIP).To4(); ip4 != nil {
-						copy(state.selfIP4[:], ip4)
-					}
-					state.peers = payload.Peers
-					state.mu.Unlock()
-
-					if payload.SelfIP != prevIP && payload.SelfIP != "" {
-						_ = configureWindowsIP(tunName, payload.SelfIP)
-						state.addLog(fmt.Sprintf("Virtual IP updated to %s", payload.SelfIP))
-					} else if len(payload.Peers) != prevCount {
-						state.addLog(fmt.Sprintf("Peers online: %d", len(payload.Peers)))
-					}
-					renderUI(state)
-				}
-			case msgPong:
-				if len(data) == 9 {
-					sentNs := int64(binary.BigEndian.Uint64(data[1:9]))
-					rtt := time.Since(time.Unix(0, sentNs)).Milliseconds()
-					if rtt < 1 {
-						rtt = 1
-					}
-					state.mu.Lock()
-					state.rttMs = rtt
-					state.mu.Unlock()
-				}
-			case msgPeerPing:
-				if len(data) == 17 {
-					reply := make([]byte, 17)
-					reply[0] = msgPeerPong
-					copy(reply[1:5], data[5:9])
-					copy(reply[5:9], data[1:5])
-					copy(reply[9:17], data[9:17])
-					sess.sendControl(reply)
-				}
-			case msgPeerPong:
-				if len(data) == 17 {
-					responderIP := net.IPv4(data[5], data[6], data[7], data[8]).String()
-					sentNs := int64(binary.BigEndian.Uint64(data[9:17]))
-					rtt := time.Since(time.Unix(0, sentNs)).Milliseconds()
-					if rtt < 1 {
-						rtt = 1
-					}
-					state.mu.Lock()
-					state.peerRTT[responderIP] = rtt
-					state.mu.Unlock()
-
-					state.burst.mu.Lock()
-					if state.burst.active && state.burst.replies != nil {
-						state.burst.replies[sentNs] = rtt
-					}
-					state.burst.mu.Unlock()
-				}
-			}
-		}
+	renderUI(state)
+	<-stopCh
+	if authFatal.Load() {
+		fmt.Println("\n[!] Authentication rejected (invalid password).")
+		pauseBeforeExit()
+		return
 	}
-
-	currentSess := firstSess
-	backoff := 500 * time.Millisecond
-
-	for {
-		renderUI(state)
-		err := runSessionLoop(currentSess)
-		currentSess.close()
-		state.activeWS.Store(nil)
-		state.connected.Store(false)
-
-		select {
-		case <-stopCh:
-			fmt.Println("\n[*] Disconnected. Virtual adapter closed.")
-			return
-		default:
-		}
-
-		state.reconnects.Add(1)
-		state.mu.Lock()
-		state.statusText = fmt.Sprintf("RECONNECTING (%v)", backoff)
-		state.mu.Unlock()
-		state.addLog(fmt.Sprintf("Disconnected (%v). Reconnecting...", err))
-		renderUI(state)
-
-		for {
-			select {
-			case <-stopCh:
-				fmt.Println("\n[*] Disconnected. Virtual adapter closed.")
-				return
-			case <-time.After(backoff):
-			}
-
-			sess, payload, code, dialErr := connectOnce()
-			if dialErr != nil {
-				if code == 401 || code == 403 {
-					state.addLog("Auth rejected (invalid password). Exiting.")
-					renderUI(state)
-					shutdown()
-					pauseBeforeExit()
-					return
-				}
-				if backoff < 3*time.Second {
-					backoff += 500 * time.Millisecond
-				}
-				state.mu.Lock()
-				state.statusText = fmt.Sprintf("RETRY IN %v", backoff)
-				state.mu.Unlock()
-				state.addLog(fmt.Sprintf("Reconnect failed (%v). Retrying...", dialErr))
-				renderUI(state)
-				continue
-			}
-
-			backoff = 500 * time.Millisecond
-			state.mu.Lock()
-			prevIP := state.selfIP
-			state.selfIP = payload.SelfIP
-			if ip4 := net.ParseIP(payload.SelfIP).To4(); ip4 != nil {
-				copy(state.selfIP4[:], ip4)
-			}
-			state.peers = payload.Peers
-			state.connectedAt = time.Now()
-			state.statusText = "ONLINE"
-			state.mu.Unlock()
-
-			if payload.SelfIP != prevIP && payload.SelfIP != "" {
-				_ = configureWindowsIP(tunName, payload.SelfIP)
-			}
-
-			state.connected.Store(true)
-			state.activeWS.Store(sess)
-			state.addLog(fmt.Sprintf("Reconnected (%s)", payload.SelfIP))
-			currentSess = sess
-			break
-		}
-	}
+	fmt.Println("\n[*] Disconnected. Virtual adapter closed.")
 }
