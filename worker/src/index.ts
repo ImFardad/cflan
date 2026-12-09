@@ -20,9 +20,9 @@ const MSG_PONG = 0x04;
 const MSG_PEER_PING = 0x06;
 const MSG_PEER_PONG = 0x07;
 
-const STALE_TIMEOUT_MS = 20_000;
-const ALARM_INTERVAL_MS = 15_000;
-const TOUCH_THROTTLE_MS = 4_000;
+const STALE_TIMEOUT_MS = 10_000;
+const ALARM_INTERVAL_MS = 6_000;
+const TOUCH_THROTTLE_MS = 3_000;
 
 const encoder = new TextEncoder();
 
@@ -47,6 +47,12 @@ function isBroadcastOrMulticast(bytes: Uint8Array, offset: number): boolean {
   return false;
 }
 
+function isMetaStale(meta: PeerMeta | null | undefined, now: number, timeoutMs = STALE_TIMEOUT_MS): boolean {
+  if (!meta) return true;
+  if (typeof meta.lastSeen !== "number" || !Number.isFinite(meta.lastSeen)) return true;
+  return now - meta.lastSeen > timeoutMs;
+}
+
 export default {
   async fetch(request: Request, env: Env): Promise<Response> {
     const url = new URL(request.url);
@@ -56,17 +62,13 @@ export default {
       return Response.json({
         ok: true,
         service: "cflan-switch",
-        version: "1.1.0",
+        version: "1.2.0",
         colo: cf?.colo ?? "unknown",
         ts: Date.now(),
       });
     }
 
-    if (url.pathname === "/ws") {
-      if (request.headers.get("Upgrade")?.toLowerCase() !== "websocket") {
-        return new Response("Expected WebSocket Upgrade", { status: 426 });
-      }
-
+    if (url.pathname === "/ws" || url.pathname === "/reset") {
       const authHeader = request.headers.get("Authorization") || "";
       const bearer = authHeader.startsWith("Bearer ") ? authHeader.slice(7) : "";
       const password = bearer || url.searchParams.get("password") || "";
@@ -83,6 +85,10 @@ export default {
       const id = env.LAN_SWITCH.idFromName(roomHash);
       const stub = env.LAN_SWITCH.get(id, { locationHint: "eeur" });
 
+      if (url.pathname === "/ws" && request.headers.get("Upgrade")?.toLowerCase() !== "websocket") {
+        return new Response("Expected WebSocket Upgrade", { status: 426 });
+      }
+
       return stub.fetch(request);
     }
 
@@ -93,41 +99,48 @@ export default {
 export class LanSwitch extends DurableObject<Env> {
   async fetch(request: Request): Promise<Response> {
     const url = new URL(request.url);
+
+    if (url.pathname === "/reset") {
+      let closed = 0;
+      for (const ws of this.ctx.getWebSockets()) {
+        try {
+          ws.close(1000, "Room reset");
+        } catch {
+          // ignore
+        }
+        closed++;
+      }
+      return Response.json({ ok: true, cleared: closed });
+    }
+
     const rawName = (url.searchParams.get("name") || "Player").trim().slice(0, 32);
     const name = rawName || "Player";
     const clientId = (url.searchParams.get("clientId") || name).trim().slice(0, 64);
     const now = Date.now();
 
-    // Evict stale sockets and replace any duplicate active session for the same clientId
     let reusedIp: string | null = null;
     const closingSockets = new Set<WebSocket>();
+
     for (const existing of this.ctx.getWebSockets()) {
       const meta = existing.deserializeAttachment() as PeerMeta | null;
-      if (!meta) {
+      if (!meta || isMetaStale(meta, now)) {
         closingSockets.add(existing);
         try {
-          existing.close(1000, "Invalid session");
+          existing.close(1000, "Inactive timeout");
         } catch {
           // ignore
         }
         continue;
       }
 
-      const isStale = now - meta.lastSeen > STALE_TIMEOUT_MS;
-      const isDuplicate = meta.clientId === clientId;
+      const isSameClient = meta.clientId === clientId;
+      const isStaleSameName = meta.name === name && now - meta.lastSeen > 4_000;
 
-      if (isDuplicate) {
+      if (isSameClient || isStaleSameName) {
         reusedIp = meta.ip;
         closingSockets.add(existing);
         try {
           existing.close(1000, "Replaced by new connection");
-        } catch {
-          // ignore
-        }
-      } else if (isStale) {
-        closingSockets.add(existing);
-        try {
-          existing.close(1000, "Inactive timeout");
         } catch {
           // ignore
         }
@@ -173,7 +186,7 @@ export class LanSwitch extends DurableObject<Env> {
 
     for (const ws of this.ctx.getWebSockets()) {
       const meta = ws.deserializeAttachment() as PeerMeta | null;
-      if (!meta || now - meta.lastSeen > STALE_TIMEOUT_MS) {
+      if (isMetaStale(meta, now)) {
         closingSockets.add(ws);
         try {
           ws.close(1000, "Inactive timeout");
@@ -214,14 +227,16 @@ export class LanSwitch extends DurableObject<Env> {
   }
 
   private broadcastPeers(skip: Set<WebSocket> = new Set()): void {
+    const now = Date.now();
     const sockets = this.ctx
       .getWebSockets()
       .filter((ws) => !skip.has(ws) && ws.readyState === WebSocket.OPEN);
+
     const peers: Array<{ ip: string; name: string; joinedAt: number }> = [];
 
     for (const ws of sockets) {
       const meta = ws.deserializeAttachment() as PeerMeta | null;
-      if (meta) {
+      if (meta && !isMetaStale(meta, now)) {
         peers.push({
           ip: meta.ip,
           name: meta.name,
@@ -233,7 +248,7 @@ export class LanSwitch extends DurableObject<Env> {
 
     for (const ws of sockets) {
       const meta = ws.deserializeAttachment() as PeerMeta | null;
-      if (!meta) continue;
+      if (!meta || isMetaStale(meta, now)) continue;
       const payload = encoder.encode(
         JSON.stringify({
           selfIp: meta.ip,
@@ -246,14 +261,14 @@ export class LanSwitch extends DurableObject<Env> {
       try {
         ws.send(frame);
       } catch {
-        // Ignore broken sockets; close/alarm cleans them up.
+        // Ignore broken sockets; alarm/close cleans them up.
       }
     }
   }
 
   private touchPeer(ws: WebSocket, meta: PeerMeta): void {
     const now = Date.now();
-    if (now - meta.lastSeen >= TOUCH_THROTTLE_MS) {
+    if (typeof meta.lastSeen !== "number" || now - meta.lastSeen >= TOUCH_THROTTLE_MS) {
       meta.lastSeen = now;
       ws.serializeAttachment(meta);
     }
@@ -285,7 +300,6 @@ export class LanSwitch extends DurableObject<Env> {
       return;
     }
 
-    // End-to-end peer ping/pong relay: [type(1)][dstIp(4)][srcIp(4)][timestamp(8)] = 17 bytes
     if (msgType === MSG_PEER_PING || msgType === MSG_PEER_PONG) {
       if (bytes.length !== 17) return;
       this.touchPeer(ws, senderMeta);

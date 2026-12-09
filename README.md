@@ -2,12 +2,13 @@
 
 A lightweight, low-latency **Virtual LAN (VLAN)** for Windows LAN gaming powered by **Cloudflare Workers + Durable Objects** (free tier) and a native **Go + Wintun** client.
 
-## Features (v1.1.0)
+## Features (v1.2.0)
 
-- **Auto-Reconnect & Persistent Virtual IP:** Keeps the `cflan0` adapter alive and automatically reconnects if your internet or proxy blips, preserving your `10.66.0.x` IP.
-- **Duplicate & Stale Peer Cleanup:** Reconnecting replaces any previous session from the same device, and inactive/ghost peers are automatically evicted after 20 seconds.
-- **Live Terminal Dashboard & Peer Ping:** Colorized TUI showing your virtual IP, Cloudflare edge datacenter, traffic stats, connected devices, and real-time **end-to-end ping to every peer** (even if Windows Firewall blocks ICMP).
-- **Interactive Hotkeys:** `[P]` Ping all peers, `[1-9]` Ping a specific device (4x burst), `[C]` Copy your virtual IP, `[R]` Force reconnect, `[Q]` / `Ctrl+C` Quit.
+- **Dedicated Packet Queue & Auto-Reconnect:** Non-blocking outbound packet queue (`txCh` + high-priority `ctrlCh`) keeps heartbeats/pings isolated from game packets, removes flaky WS control-ping stalls, and preserves your `10.66.0.x` IP across reconnects.
+- **OS Noise Filtering & Windows Firewall Auto-Setup:** Filters out Windows IGMP/mDNS/SSDP/APIPA chatter, sets `cflan0` metric to `5`, and marks the adapter `Private` so LAN games and ICMP pings aren't blocked.
+- **Duplicate & Stale Peer Cleanup:** Evicts inactive/zombie connections within 6–10 seconds and replaces stale same-device sessions immediately (also supports `--reset` to clear a room on connect).
+- **Live Terminal Dashboard & Peer Ping:** Colorized TUI showing your virtual IP, Cloudflare edge datacenter, reconnect counter, traffic stats, connected devices, and real-time **end-to-end ping to every peer**.
+- **Interactive Hotkeys:** `[P]` Ping all peers, `[1-9]` Ping a specific device (4x burst with loss/min/avg/max), `[C]` Copy your virtual IP, `[R]` Force reconnect, `[Q]` / `Ctrl+C` Quit.
 
 ## Architecture
 

@@ -33,7 +33,7 @@ import (
 var wintunDLL []byte
 
 const (
-	appVersion = "1.1.0"
+	appVersion = "1.2.0"
 
 	msgPacket   = 0x01
 	msgPeers    = 0x02
@@ -72,45 +72,119 @@ type WorkerInfo struct {
 }
 
 type wsSession struct {
-	conn    *websocket.Conn
-	writeMu sync.Mutex
+	conn      *websocket.Conn
+	ctrlCh    chan []byte
+	txCh      chan []byte
+	done      chan struct{}
+	closeOnce sync.Once
 }
 
-func (s *wsSession) writeBinary(data []byte) error {
-	s.writeMu.Lock()
-	defer s.writeMu.Unlock()
-	_ = s.conn.SetWriteDeadline(time.Now().Add(8 * time.Second))
+func newWSSession(conn *websocket.Conn) *wsSession {
+	s := &wsSession{
+		conn:   conn,
+		ctrlCh: make(chan []byte, 32),
+		txCh:   make(chan []byte, 256),
+		done:   make(chan struct{}),
+	}
+	go s.writerLoop()
+	return s
+}
+
+func (s *wsSession) writerLoop() {
+	for {
+		// Prioritize control/ping frames over data packets
+		select {
+		case <-s.done:
+			return
+		case msg := <-s.ctrlCh:
+			if err := s.writeRaw(msg); err != nil {
+				s.close()
+				return
+			}
+			continue
+		default:
+		}
+
+		select {
+		case <-s.done:
+			return
+		case msg := <-s.ctrlCh:
+			if err := s.writeRaw(msg); err != nil {
+				s.close()
+				return
+			}
+		case msg := <-s.txCh:
+			if err := s.writeRaw(msg); err != nil {
+				s.close()
+				return
+			}
+		}
+	}
+}
+
+func (s *wsSession) writeRaw(data []byte) error {
+	_ = s.conn.SetWriteDeadline(time.Now().Add(12 * time.Second))
 	return s.conn.WriteMessage(websocket.BinaryMessage, data)
 }
 
-func (s *wsSession) writePingControl() error {
-	s.writeMu.Lock()
-	defer s.writeMu.Unlock()
-	return s.conn.WriteControl(websocket.PingMessage, []byte("hb"), time.Now().Add(5*time.Second))
+func (s *wsSession) sendControl(data []byte) bool {
+	select {
+	case <-s.done:
+		return false
+	case s.ctrlCh <- data:
+		return true
+	default:
+		return false
+	}
+}
+
+func (s *wsSession) sendPacket(data []byte) bool {
+	select {
+	case <-s.done:
+		return false
+	case s.txCh <- data:
+		return true
+	default:
+		return false
+	}
 }
 
 func (s *wsSession) close() {
-	_ = s.conn.Close()
+	s.closeOnce.Do(func() {
+		close(s.done)
+		_ = s.conn.Close()
+	})
+}
+
+type burstTracker struct {
+	mu      sync.Mutex
+	active  bool
+	replies map[int64]int64
 }
 
 type AppState struct {
 	mu          sync.RWMutex
+	renderMu    sync.Mutex
 	workerURL   string
 	colo        string
 	selfIP      string
+	selfIP4     [4]byte
 	selfName    string
 	peers       []PeerMeta
 	peerRTT     map[string]int64
 	rttMs       int64
 	statusText  string
 	connectedAt time.Time
+	reconnects  atomic.Uint64
 	logs        []string
 	txPackets   atomic.Uint64
 	rxPackets   atomic.Uint64
 	txBytes     atomic.Uint64
 	rxBytes     atomic.Uint64
+	droppedTx   atomic.Uint64
 	connected   atomic.Bool
 	activeWS    atomic.Pointer[wsSession]
+	burst       burstTracker
 }
 
 func newAppState(workerURL, selfName string) *AppState {
@@ -120,6 +194,15 @@ func newAppState(workerURL, selfName string) *AppState {
 		peerRTT:    make(map[string]int64),
 		statusText: "Connecting...",
 	}
+}
+
+func (s *AppState) setSelfIP(ipStr string) {
+	s.mu.Lock()
+	s.selfIP = ipStr
+	if ip4 := net.ParseIP(ipStr).To4(); ip4 != nil {
+		copy(s.selfIP4[:], ip4)
+	}
+	s.mu.Unlock()
 }
 
 func (s *AppState) addLog(line string) {
@@ -187,6 +270,17 @@ func configureWindowsIP(ifaceName, ip string) error {
 	if err != nil {
 		return fmt.Errorf("netsh failed: %v (%s)", err, strings.TrimSpace(string(out)))
 	}
+
+	// Prefer cflan0 over other VPN adapters for 10.66.0.0/24 and set profile to Private for LAN games/ICMP
+	metricCmd := exec.Command("netsh", "interface", "ipv4", "set", "interface", ifaceName, "metric=5")
+	metricCmd.SysProcAttr = &syscall.SysProcAttr{HideWindow: true}
+	_ = metricCmd.Run()
+
+	profCmd := exec.Command("powershell", "-NoProfile", "-NonInteractive", "-Command",
+		fmt.Sprintf("Set-NetConnectionProfile -InterfaceAlias '%s' -NetworkCategory Private -ErrorAction SilentlyContinue", ifaceName))
+	profCmd.SysProcAttr = &syscall.SysProcAttr{HideWindow: true}
+	_ = profCmd.Run()
+
 	return nil
 }
 
@@ -235,6 +329,24 @@ func fetchWorkerColo(httpBase string) string {
 		return ""
 	}
 	return info.Colo
+}
+
+func resetWorkerRoom(httpBase, password string) error {
+	req, err := http.NewRequest("POST", httpBase+"/reset", nil)
+	if err != nil {
+		return err
+	}
+	req.Header.Set("Authorization", "Bearer "+password)
+	client := &http.Client{Timeout: 6 * time.Second}
+	resp, err := client.Do(req)
+	if err != nil {
+		return err
+	}
+	defer resp.Body.Close()
+	if resp.StatusCode >= 300 {
+		return fmt.Errorf("HTTP %d", resp.StatusCode)
+	}
+	return nil
 }
 
 func promptIfEmpty(val, label string) string {
@@ -299,7 +411,34 @@ func padRight(s string, width int) string {
 	return s + strings.Repeat(" ", width-len(s))
 }
 
+// Filter out noisy Windows OS background traffic (IGMP, mDNS, SSDP, LLMNR, APIPA, 0.0.0.0)
+// while keeping game unicast (10.66.0.x) and LAN game broadcasts (10.66.0.255 / 255.255.255.255).
+func shouldForwardIPv4(pkt []byte, selfIP4 [4]byte) bool {
+	if len(pkt) < 20 || pkt[0]>>4 != 4 {
+		return false
+	}
+	if pkt[12] != selfIP4[0] || pkt[13] != selfIP4[1] || pkt[14] != selfIP4[2] || pkt[15] != selfIP4[3] {
+		return false
+	}
+	proto := pkt[9]
+	if proto == 2 { // IGMP
+		return false
+	}
+	d0, d1, d2, d3 := pkt[16], pkt[17], pkt[18], pkt[19]
+	// Keep 10.66.0.x unicast/broadcast and 255.255.255.255
+	if d0 == 10 && d1 == 66 && d2 == 0 {
+		return true
+	}
+	if d0 == 255 && d1 == 255 && d2 == 255 && d3 == 255 {
+		return true
+	}
+	return false
+}
+
 func renderUI(state *AppState) {
+	state.renderMu.Lock()
+	defer state.renderMu.Unlock()
+
 	state.mu.RLock()
 	selfIP := state.selfIP
 	selfName := state.selfName
@@ -348,8 +487,10 @@ func renderUI(state *AppState) {
 	out.WriteString(fmt.Sprintf("  %sWorker      :%s %s%s\n", ansiDim, ansiReset, workerURL, coloInfo))
 	out.WriteString(fmt.Sprintf("  %sDevice      :%s %s  %s│%s  %sAdapter:%s %s (%s/24)\n",
 		ansiDim, ansiReset, selfName, ansiDim, ansiReset, ansiDim, ansiReset, tunName, selfIP))
-	out.WriteString(fmt.Sprintf("  %sYour LAN IP :%s %s%s%s  %s│%s  %sUptime:%s %s\n",
-		ansiDim, ansiReset, ansiBold+ansiGreen, selfIP, ansiReset, ansiDim, ansiReset, ansiDim, ansiReset, uptime))
+	out.WriteString(fmt.Sprintf("  %sYour LAN IP :%s %s%s%s  %s│%s  %sUptime:%s %s  %s│%s  %sReconnects:%s %d\n",
+		ansiDim, ansiReset, ansiBold+ansiGreen, selfIP, ansiReset,
+		ansiDim, ansiReset, ansiDim, ansiReset, uptime,
+		ansiDim, ansiReset, ansiDim, ansiReset, state.reconnects.Load()))
 	out.WriteString(fmt.Sprintf("  %sWorker Ping :%s %s%s\n", ansiDim, ansiReset, colorPingPadded(rtt, 10), estPeer))
 	out.WriteString(fmt.Sprintf("  %sTraffic     :%s TX %s (%d pkts)  %s│%s  RX %s (%d pkts)\n",
 		ansiDim, ansiReset,
@@ -377,7 +518,7 @@ func renderUI(state *AppState) {
 	}
 
 	out.WriteString(fmt.Sprintf("%s├────────────────────────────────────────────────────────────────────┤%s\n", ansiCyan, ansiReset))
-	out.WriteString(fmt.Sprintf("  %sHotkeys:%s %s[P]%s Ping All  %s[1-9]%s Ping Device  %s[C]%s Copy IP  %s[R]%s Reconnect  %s[Q]%s Quit\n",
+	out.WriteString(fmt.Sprintf("  %sHotkeys:%s %s[P]%s Ping All  %s[1-9]%s Ping #  %s[C]%s Copy IP  %s[R]%s Reconnect  %s[Q]%s Quit\n",
 		ansiDim, ansiReset,
 		ansiBold+ansiCyan, ansiReset,
 		ansiBold+ansiCyan, ansiReset,
@@ -413,7 +554,6 @@ func buildPeerPingFrame(msgType byte, dstIPStr, srcIPStr string, ts int64) ([]by
 func pingAllPeers(state *AppState) {
 	sess := state.activeWS.Load()
 	if sess == nil {
-		state.addLog("Cannot ping: not connected")
 		return
 	}
 	state.mu.RLock()
@@ -422,18 +562,13 @@ func pingAllPeers(state *AppState) {
 	copy(peers, state.peers)
 	state.mu.RUnlock()
 
-	count := 0
 	for _, p := range peers {
 		if p.IP == selfIP {
 			continue
 		}
 		if frame, ok := buildPeerPingFrame(msgPeerPing, p.IP, selfIP, time.Now().UnixNano()); ok {
-			_ = sess.writeBinary(frame)
-			count++
+			sess.sendControl(frame)
 		}
-	}
-	if count == 0 {
-		state.addLog("No other peers connected to ping.")
 	}
 }
 
@@ -441,6 +576,7 @@ func pingSpecificPeer(state *AppState, index int) {
 	sess := state.activeWS.Load()
 	if sess == nil {
 		state.addLog("Cannot ping: not connected")
+		renderUI(state)
 		return
 	}
 	state.mu.RLock()
@@ -454,6 +590,7 @@ func pingSpecificPeer(state *AppState, index int) {
 
 	if target.IP == selfIP {
 		state.addLog(fmt.Sprintf("Device #%d (%s) is your local adapter (%s).", index+1, target.Name, selfIP))
+		renderUI(state)
 		return
 	}
 
@@ -461,24 +598,59 @@ func pingSpecificPeer(state *AppState, index int) {
 	renderUI(state)
 
 	go func() {
-		for i := 0; i < 4; i++ {
+		const count = 4
+		sentTokens := make([]int64, 0, count)
+
+		state.burst.mu.Lock()
+		state.burst.active = true
+		state.burst.replies = make(map[int64]int64, count)
+		state.burst.mu.Unlock()
+
+		for i := 0; i < count; i++ {
 			s := state.activeWS.Load()
 			if s == nil {
 				break
 			}
-			if frame, ok := buildPeerPingFrame(msgPeerPing, target.IP, selfIP, time.Now().UnixNano()); ok {
-				_ = s.writeBinary(frame)
+			ts := time.Now().UnixNano()
+			sentTokens = append(sentTokens, ts)
+			if frame, ok := buildPeerPingFrame(msgPeerPing, target.IP, selfIP, ts); ok {
+				s.sendControl(frame)
 			}
 			time.Sleep(250 * time.Millisecond)
 		}
-		time.Sleep(350 * time.Millisecond)
-		state.mu.RLock()
-		ms := state.peerRTT[target.IP]
-		state.mu.RUnlock()
-		if ms > 0 {
-			state.addLog(fmt.Sprintf("Result %s (%s): %d ms E2E", target.Name, target.IP, ms))
+
+		// Wait up to 1.2s for the last reply
+		time.Sleep(1200 * time.Millisecond)
+
+		state.burst.mu.Lock()
+		state.burst.active = false
+		replies := state.burst.replies
+		state.burst.replies = nil
+		state.burst.mu.Unlock()
+
+		var recv int
+		var minMs, maxMs, sumMs int64
+		minMs = 999999
+		for _, tok := range sentTokens {
+			if rtt, ok := replies[tok]; ok {
+				recv++
+				sumMs += rtt
+				if rtt < minMs {
+					minMs = rtt
+				}
+				if rtt > maxMs {
+					maxMs = rtt
+				}
+			}
+		}
+
+		if recv > 0 {
+			avg := sumMs / int64(recv)
+			loss := (count - recv) * 100 / count
+			state.addLog(fmt.Sprintf("Ping %s: %d/%d (%d%% loss) min=%dms avg=%dms max=%dms",
+				target.IP, recv, count, loss, minMs, avg, maxMs))
 		} else {
-			state.addLog(fmt.Sprintf("No reply from %s (%s)", target.Name, target.IP))
+			state.addLog(fmt.Sprintf("Ping %s: 0/%d replies (100%% loss / timeout)", target.IP, count))
 		}
 		renderUI(state)
 	}()
@@ -490,6 +662,7 @@ func main() {
 	urlFlag := flag.String("url", "", "Cloudflare Worker URL (e.g. https://cflan-switch.xxx.workers.dev)")
 	passFlag := flag.String("password", "", "Virtual LAN room password")
 	nameFlag := flag.String("name", "", "Device name shown to peers")
+	resetFlag := flag.Bool("reset", false, "Clear stale sessions in the room before connecting")
 	flag.Parse()
 
 	if !isAdmin() {
@@ -525,6 +698,11 @@ func main() {
 		os.Exit(1)
 	}
 
+	if *resetFlag {
+		fmt.Println("[*] Resetting room sessions...")
+		_ = resetWorkerRoom(httpBase, password)
+	}
+
 	state := newAppState(httpBase, deviceName)
 	state.colo = fetchWorkerColo(httpBase)
 
@@ -543,11 +721,7 @@ func main() {
 			}
 			return nil, PeersPayload{}, code, err
 		}
-		_ = conn.SetReadDeadline(time.Now().Add(20 * time.Second))
-		conn.SetPongHandler(func(string) error {
-			_ = conn.SetReadDeadline(time.Now().Add(20 * time.Second))
-			return nil
-		})
+		_ = conn.SetReadDeadline(time.Now().Add(35 * time.Second))
 
 		for {
 			msgType, data, err := conn.ReadMessage()
@@ -561,7 +735,7 @@ func main() {
 					_ = conn.Close()
 					return nil, PeersPayload{}, 0, err
 				}
-				return &wsSession{conn: conn}, initPayload, 200, nil
+				return newWSSession(conn), initPayload, 200, nil
 			}
 		}
 	}
@@ -595,7 +769,7 @@ func main() {
 		os.Exit(1)
 	}
 
-	state.selfIP = initPayload.SelfIP
+	state.setSelfIP(initPayload.SelfIP)
 	state.peers = initPayload.Peers
 	state.connectedAt = time.Now()
 	state.connected.Store(true)
@@ -677,7 +851,7 @@ func main() {
 		}
 	}()
 
-	// Goroutine 1: Read IP packets from Wintun -> forward over active WebSocket
+	// Goroutine 1: Read IP packets from Wintun -> queue to active WebSocket
 	go func() {
 		const offset = 16
 		bufs := [][]byte{make([]byte, offset+tunMTU+64)}
@@ -700,41 +874,51 @@ func main() {
 			if sess == nil {
 				continue
 			}
+			state.mu.RLock()
+			selfIP4 := state.selfIP4
+			state.mu.RUnlock()
+
 			for i := 0; i < n; i++ {
 				pktLen := sizes[i]
 				if pktLen < 20 {
 					continue
 				}
 				pkt := bufs[i][offset : offset+pktLen]
-				if pkt[0]>>4 != 4 {
+				if !shouldForwardIPv4(pkt, selfIP4) {
 					continue
 				}
 				frame := make([]byte, 1+pktLen)
 				frame[0] = msgPacket
 				copy(frame[1:], pkt)
-				if err := sess.writeBinary(frame); err == nil {
+				if sess.sendPacket(frame) {
 					state.txPackets.Add(1)
 					state.txBytes.Add(uint64(pktLen))
+				} else {
+					state.droppedTx.Add(1)
 				}
 			}
 		}
 	}()
 
-	// Helper to run read loop on an active session until disconnect
 	runSessionLoop := func(sess *wsSession) error {
 		const offset = 16
 		writeBuf := make([]byte, offset+tunMTU+128)
 		sessionDone := make(chan struct{})
 		defer close(sessionDone)
 
-		// Per-session heartbeat (2s app ping + WS control ping + 3s peer ping)
+		// Per-session heartbeat (2s binary ping + 3s peer ping) & UI refresh
 		go func() {
-			pingFrame := make([]byte, 9)
-			pingFrame[0] = msgPing
 			hbTicker := time.NewTicker(2 * time.Second)
 			peerTicker := time.NewTicker(3 * time.Second)
 			defer hbTicker.Stop()
 			defer peerTicker.Stop()
+
+			// Send an immediate ping on connect
+			pf0 := make([]byte, 9)
+			pf0[0] = msgPing
+			binary.BigEndian.PutUint64(pf0[1:9], uint64(time.Now().UnixNano()))
+			sess.sendControl(pf0)
+			pingAllPeers(state)
 
 			for {
 				select {
@@ -746,12 +930,10 @@ func main() {
 					sess.close()
 					return
 				case <-hbTicker.C:
-					binary.BigEndian.PutUint64(pingFrame[1:9], uint64(time.Now().UnixNano()))
-					if err := sess.writeBinary(pingFrame); err != nil {
-						sess.close()
-						return
-					}
-					if err := sess.writePingControl(); err != nil {
+					pf := make([]byte, 9)
+					pf[0] = msgPing
+					binary.BigEndian.PutUint64(pf[1:9], uint64(time.Now().UnixNano()))
+					if !sess.sendControl(pf) {
 						sess.close()
 						return
 					}
@@ -763,7 +945,7 @@ func main() {
 		}()
 
 		for {
-			_ = sess.conn.SetReadDeadline(time.Now().Add(20 * time.Second))
+			_ = sess.conn.SetReadDeadline(time.Now().Add(35 * time.Second))
 			msgType, data, err := sess.conn.ReadMessage()
 			if err != nil {
 				return err
@@ -790,6 +972,9 @@ func main() {
 					prevIP := state.selfIP
 					prevCount := len(state.peers)
 					state.selfIP = payload.SelfIP
+					if ip4 := net.ParseIP(payload.SelfIP).To4(); ip4 != nil {
+						copy(state.selfIP4[:], ip4)
+					}
 					state.peers = payload.Peers
 					state.mu.Unlock()
 
@@ -799,7 +984,6 @@ func main() {
 					} else if len(payload.Peers) != prevCount {
 						state.addLog(fmt.Sprintf("Peers online: %d", len(payload.Peers)))
 					}
-					pingAllPeers(state)
 					renderUI(state)
 				}
 			case msgPong:
@@ -815,13 +999,12 @@ func main() {
 				}
 			case msgPeerPing:
 				if len(data) == 17 {
-					// Swap dst/src and reply with MSG_PEER_PONG keeping original timestamp
 					reply := make([]byte, 17)
 					reply[0] = msgPeerPong
 					copy(reply[1:5], data[5:9])
 					copy(reply[5:9], data[1:5])
 					copy(reply[9:17], data[9:17])
-					_ = sess.writeBinary(reply)
+					sess.sendControl(reply)
 				}
 			case msgPeerPong:
 				if len(data) == 17 {
@@ -834,12 +1017,17 @@ func main() {
 					state.mu.Lock()
 					state.peerRTT[responderIP] = rtt
 					state.mu.Unlock()
+
+					state.burst.mu.Lock()
+					if state.burst.active && state.burst.replies != nil {
+						state.burst.replies[sentNs] = rtt
+					}
+					state.burst.mu.Unlock()
 				}
 			}
 		}
 	}
 
-	// Main resilient connection loop (auto-reconnects forever until user quits)
 	currentSess := firstSess
 	backoff := time.Second
 
@@ -857,6 +1045,7 @@ func main() {
 		default:
 		}
 
+		state.reconnects.Add(1)
 		state.mu.Lock()
 		state.statusText = fmt.Sprintf("RECONNECTING (%v)", backoff)
 		state.mu.Unlock()
@@ -895,6 +1084,9 @@ func main() {
 			state.mu.Lock()
 			prevIP := state.selfIP
 			state.selfIP = payload.SelfIP
+			if ip4 := net.ParseIP(payload.SelfIP).To4(); ip4 != nil {
+				copy(state.selfIP4[:], ip4)
+			}
 			state.peers = payload.Peers
 			state.connectedAt = time.Now()
 			state.statusText = "ONLINE"
