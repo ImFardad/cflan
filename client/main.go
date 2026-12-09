@@ -3,7 +3,9 @@ package main
 import (
 	"bufio"
 	"bytes"
+	"context"
 	"crypto/rand"
+	"crypto/tls"
 	_ "embed"
 	"encoding/binary"
 	"encoding/hex"
@@ -35,7 +37,7 @@ import (
 var wintunDLL []byte
 
 const (
-	appVersion = "1.4.0"
+	appVersion = "1.4.1"
 
 	msgPacket   = 0x01
 	msgPeers    = 0x02
@@ -82,6 +84,7 @@ type WorkerInfo struct {
 type wsLane struct {
 	id           int
 	port         int
+	remoteIP     string
 	connID       string
 	conn         *websocket.Conn
 	ctrlCh       chan []byte
@@ -94,10 +97,11 @@ type wsLane struct {
 	closed       atomic.Bool
 }
 
-func newWSLane(id, port int, connID string, conn *websocket.Conn) *wsLane {
+func newWSLane(id, port int, remoteIP, connID string, conn *websocket.Conn) *wsLane {
 	l := &wsLane{
 		id:        id,
 		port:      port,
+		remoteIP:  remoteIP,
 		connID:    connID,
 		conn:      conn,
 		ctrlCh:    make(chan []byte, 32),
@@ -196,10 +200,11 @@ type burstTracker struct {
 }
 
 type laneSnapshot struct {
-	port    int
-	rttMs   int64
-	healthy bool
-	ageSec  int
+	port     int
+	remoteIP string
+	rttMs    int64
+	healthy  bool
+	ageSec   int
 }
 
 type AppState struct {
@@ -295,6 +300,18 @@ func (s *AppState) activePortsSet() map[int]bool {
 	return m
 }
 
+func (s *AppState) activeIPsSet() map[string]bool {
+	s.lanesMu.RLock()
+	m := make(map[string]bool, len(s.lanes))
+	for _, l := range s.lanes {
+		if !l.closed.Load() && l.remoteIP != "" {
+			m[l.remoteIP] = true
+		}
+	}
+	s.lanesMu.RUnlock()
+	return m
+}
+
 func (s *AppState) oldestLane() *wsLane {
 	s.lanesMu.RLock()
 	defer s.lanesMu.RUnlock()
@@ -373,10 +390,11 @@ func (s *AppState) snapshotLanes() (snaps []laneSnapshot, bestRTT int64, online 
 			}
 		}
 		snaps = append(snaps, laneSnapshot{
-			port:    l.port,
-			rttMs:   rtt,
-			healthy: h,
-			ageSec:  int(time.Since(l.createdAt).Seconds()),
+			port:     l.port,
+			remoteIP: l.remoteIP,
+			rttMs:    rtt,
+			healthy:  h,
+			ageSec:   int(time.Since(l.createdAt).Seconds()),
 		})
 	}
 	s.lanesMu.RUnlock()
@@ -932,8 +950,8 @@ func main() {
 	nameFlag := flag.String("name", "", "Device name shown to peers")
 	ipFlag := flag.String("ip", "", "Optional static LAN IP (e.g. 10.66.0.10)")
 	portsFlag := flag.String("ports", "", "Comma-separated HTTPS ports (default 443,8443,2053,2083,2087,2096)")
-	lanesFlag := flag.Int("lanes", 3, "Concurrent WebSocket lanes across ports (1-5)")
-	handoverFlag := flag.Int("handover", 15, "Seamless port handover interval in seconds (0 to disable)")
+	lanesFlag := flag.Int("lanes", 2, "Concurrent WebSocket lanes across ports & DNS IPs (1-5)")
+	handoverFlag := flag.Int("handover", 25, "Seamless port handover interval in seconds (0 to disable)")
 	resetFlag := flag.Bool("reset", false, "Clear stale sessions in the room before connecting")
 	flag.Parse()
 
@@ -987,6 +1005,53 @@ func main() {
 		portPool = parsePortList(*portsFlag, defaultMultiPorts)
 	}
 
+	var dnsMu sync.Mutex
+	var cachedDNSIPs []string
+	var lastDNSFetch time.Time
+	var dnsCursor int
+
+	resolveDNSIPs := func(force bool) []string {
+		dnsMu.Lock()
+		defer dnsMu.Unlock()
+		if !force && len(cachedDNSIPs) > 0 && time.Since(lastDNSFetch) < 60*time.Second {
+			return append([]string(nil), cachedDNSIPs...)
+		}
+		if addrs, err := net.LookupHost(targetBase.hostname); err == nil {
+			ips := make([]string, 0, len(addrs))
+			seen := make(map[string]bool)
+			for _, a := range addrs {
+				if ip := net.ParseIP(a); ip != nil && ip.To4() != nil && !seen[a] {
+					seen[a] = true
+					ips = append(ips, a)
+				}
+			}
+			if len(ips) > 0 {
+				cachedDNSIPs = ips
+				lastDNSFetch = time.Now()
+			}
+		}
+		return append([]string(nil), cachedDNSIPs...)
+	}
+
+	pickNextDNSIP := func(avoid map[string]bool) string {
+		ips := resolveDNSIPs(false)
+		if len(ips) == 0 {
+			return ""
+		}
+		dnsMu.Lock()
+		defer dnsMu.Unlock()
+		for i := 0; i < len(ips); i++ {
+			ip := ips[(dnsCursor+i)%len(ips)]
+			if !avoid[ip] {
+				dnsCursor = (dnsCursor + i + 1) % len(ips)
+				return ip
+			}
+		}
+		ip := ips[dnsCursor%len(ips)]
+		dnsCursor = (dnsCursor + 1) % len(ips)
+		return ip
+	}
+
 	var portIdxMu sync.Mutex
 	var portCursor int
 	pickNextPort := func(avoid map[int]bool) int {
@@ -1015,15 +1080,34 @@ func main() {
 
 	dialHeaders := http.Header{}
 	dialHeaders.Set("Authorization", "Bearer "+password)
-	dialer := websocket.Dialer{
-		HandshakeTimeout: 8 * time.Second,
-	}
 
 	var laneSeq atomic.Int64
 
-	dialLane := func(port int) (*wsLane, PeersPayload, int, error) {
+	dialLane := func(port int, targetIP string) (*wsLane, PeersPayload, int, error) {
 		connID := randomHex(6)
 		wsURL := targetBase.wsURLForPort(port, connID)
+
+		netDialer := &net.Dialer{
+			Timeout:   4 * time.Second,
+			KeepAlive: 15 * time.Second,
+		}
+		dialer := websocket.Dialer{
+			HandshakeTimeout: 6 * time.Second,
+			NetDialContext: func(ctx context.Context, network, addr string) (net.Conn, error) {
+				if targetIP == "" {
+					return netDialer.DialContext(ctx, network, addr)
+				}
+				_, origPort, err := net.SplitHostPort(addr)
+				if err != nil || origPort == "" {
+					origPort = strconv.Itoa(port)
+				}
+				return netDialer.DialContext(ctx, network, net.JoinHostPort(targetIP, origPort))
+			},
+		}
+		if targetBase.wsScheme == "wss" {
+			dialer.TLSClientConfig = &tls.Config{ServerName: targetBase.hostname}
+		}
+
 		conn, resp, err := dialer.Dial(wsURL, dialHeaders)
 		if err != nil {
 			code := 0
@@ -1047,24 +1131,36 @@ func main() {
 					return nil, PeersPayload{}, 0, err
 				}
 				id := int(laneSeq.Add(1))
-				lane := newWSLane(id, port, connID, conn)
+				remoteIP := targetIP
+				if remoteIP == "" && conn.RemoteAddr() != nil {
+					if h, _, e := net.SplitHostPort(conn.RemoteAddr().String()); e == nil {
+						remoteIP = h
+					}
+				}
+				lane := newWSLane(id, port, remoteIP, connID, conn)
 				return lane, initPayload, 200, nil
 			}
 		}
 	}
 
-	// Connect initial primary lane (try ports in pool until one connects)
+	// Connect initial primary lane (try resolved DNS A records & ports)
 	fmt.Printf("[*] Connecting to %s ...\n", httpBase)
+	initialIPs := resolveDNSIPs(true)
+	if len(initialIPs) == 0 {
+		initialIPs = []string{""}
+	}
 	var firstLane *wsLane
 	var initPayload PeersPayload
 	var firstCode int
 	var firstErr error
 	for _, p := range portPool {
-		firstLane, initPayload, firstCode, firstErr = dialLane(p)
-		if firstErr == nil {
-			break
+		for _, ip := range initialIPs {
+			firstLane, initPayload, firstCode, firstErr = dialLane(p, ip)
+			if firstErr == nil || firstCode == 401 || firstCode == 403 {
+				break
+			}
 		}
-		if firstCode == 401 || firstCode == 403 {
+		if firstErr == nil || firstCode == 401 || firstCode == 403 {
 			break
 		}
 	}
@@ -1264,11 +1360,25 @@ func main() {
 	startLane(firstLane)
 
 	performHandover := func(reason string) {
-		avoid := state.activePortsSet()
-		newPort := pickNextPort(avoid)
+		avoidPorts := state.activePortsSet()
+		avoidIPs := state.activeIPsSet()
+		newPort := pickNextPort(avoidPorts)
+		newIP := pickNextDNSIP(avoidIPs)
 		old := state.oldestLane()
 
-		newLane, payload, code, err := dialLane(newPort)
+		newLane, payload, code, err := dialLane(newPort, newIP)
+		if err != nil {
+			if code == 401 || code == 403 {
+				authFatal.Store(true)
+				shutdown()
+				return
+			}
+			// Fallback to another DNS IP if available
+			altIP := pickNextDNSIP(map[string]bool{newIP: true})
+			if altIP != "" && altIP != newIP {
+				newLane, payload, code, err = dialLane(newPort, altIP)
+			}
+		}
 		if err != nil {
 			if code == 401 || code == 403 {
 				authFatal.Store(true)
@@ -1298,7 +1408,7 @@ func main() {
 		}
 	}
 
-	// Lane Maintainer: keeps targetLanes active at all times
+	// Lane Maintainer: keeps targetLanes active at all times across distinct ports & DNS IPs
 	var dialMu sync.Mutex
 	go func() {
 		ticker := time.NewTicker(1200 * time.Millisecond)
@@ -1311,9 +1421,9 @@ func main() {
 				return
 			default:
 			}
-			avoid := state.activePortsSet()
-			p := pickNextPort(avoid)
-			if lane, payload, code, err := dialLane(p); err == nil {
+			p := pickNextPort(state.activePortsSet())
+			ip := pickNextDNSIP(state.activeIPsSet())
+			if lane, payload, code, err := dialLane(p, ip); err == nil {
 				state.mu.Lock()
 				state.peers = payload.Peers
 				state.mu.Unlock()
@@ -1342,10 +1452,20 @@ func main() {
 						return
 					default:
 					}
-					avoid := state.activePortsSet()
-					p := pickNextPort(avoid)
 					wasEmpty := state.laneCount() == 0
-					lane, payload, code, err := dialLane(p)
+					if wasEmpty {
+						resolveDNSIPs(true)
+					}
+					p := pickNextPort(state.activePortsSet())
+					ip := pickNextDNSIP(state.activeIPsSet())
+					lane, payload, code, err := dialLane(p, ip)
+					if err != nil && wasEmpty {
+						// Immediately try another DNS A record before giving up this cycle
+						altIP := pickNextDNSIP(map[string]bool{ip: true})
+						if altIP != "" && altIP != ip {
+							lane, payload, code, err = dialLane(p, altIP)
+						}
+					}
 					if err != nil {
 						if code == 401 || code == 403 {
 							authFatal.Store(true)
@@ -1353,6 +1473,8 @@ func main() {
 							shutdown()
 							return
 						}
+						state.addLog(fmt.Sprintf("Reconnect :%d (%s) failed: %v", p, ip, err))
+						renderUI(state)
 						break
 					}
 					state.mu.Lock()
@@ -1365,7 +1487,7 @@ func main() {
 					state.addLane(lane)
 					startLane(lane)
 					if wasEmpty {
-						state.addLog(fmt.Sprintf("Restored connection on :%d (%s)", lane.port, payload.SelfIP))
+						state.addLog(fmt.Sprintf("Restored on :%d (%s)", lane.port, payload.SelfIP))
 					} else {
 						state.addLog(fmt.Sprintf("Added backup lane on :%d", lane.port))
 					}
