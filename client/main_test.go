@@ -40,14 +40,17 @@ func TestShouldForwardIPv4(t *testing.T) {
 }
 
 func TestNormalizeURLs(t *testing.T) {
-	ws, base, err := normalizeURLs("https://cflan-switch.example.workers.dev", "MyPC", "cid123")
+	ws, base, host, port, isTLS, err := normalizeURLs("https://cflan-switch.example.workers.dev", "MyPC", "cid123", "10.66.0.10")
 	if err != nil {
 		t.Fatalf("unexpected err: %v", err)
 	}
 	if base != "https://cflan-switch.example.workers.dev" {
 		t.Fatalf("unexpected base: %s", base)
 	}
-	expectedWS := "wss://cflan-switch.example.workers.dev/ws?clientId=cid123&name=MyPC"
+	if host != "cflan-switch.example.workers.dev" || port != "443" || !isTLS {
+		t.Fatalf("unexpected host/port/tls: %s %s %v", host, port, isTLS)
+	}
+	expectedWS := "wss://cflan-switch.example.workers.dev/ws?clientId=cid123&ip=10.66.0.10&name=MyPC"
 	if ws != expectedWS {
 		t.Fatalf("got ws=%s, want %s", ws, expectedWS)
 	}

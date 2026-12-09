@@ -26,10 +26,15 @@ const TOUCH_THROTTLE_MS = 3_000;
 
 const encoder = new TextEncoder();
 
-async function sha256Hex(input: string): Promise<string> {
+async function sha256Bytes(input: string): Promise<Uint8Array> {
   const data = encoder.encode(input);
   const hash = await crypto.subtle.digest("SHA-256", data);
-  return Array.from(new Uint8Array(hash))
+  return new Uint8Array(hash);
+}
+
+async function sha256Hex(input: string): Promise<string> {
+  const bytes = await sha256Bytes(input);
+  return Array.from(bytes)
     .map((b) => b.toString(16).padStart(2, "0"))
     .join("");
 }
@@ -47,6 +52,14 @@ function isBroadcastOrMulticast(bytes: Uint8Array, offset: number): boolean {
   return false;
 }
 
+function isValidLanIp(ip: string): boolean {
+  const parts = ip.split(".");
+  if (parts.length !== 4) return false;
+  if (parts[0] !== "10" || parts[1] !== "66" || parts[2] !== "0") return false;
+  const last = Number(parts[3]);
+  return Number.isInteger(last) && last >= 1 && last <= 254;
+}
+
 function isMetaStale(meta: PeerMeta | null | undefined, now: number, timeoutMs = STALE_TIMEOUT_MS): boolean {
   if (!meta) return true;
   if (typeof meta.lastSeen !== "number" || !Number.isFinite(meta.lastSeen)) return true;
@@ -62,7 +75,7 @@ export default {
       return Response.json({
         ok: true,
         service: "cflan-switch",
-        version: "1.2.0",
+        version: "1.3.0",
         colo: cf?.colo ?? "unknown",
         ts: Date.now(),
       });
@@ -116,6 +129,7 @@ export class LanSwitch extends DurableObject<Env> {
     const rawName = (url.searchParams.get("name") || "Player").trim().slice(0, 32);
     const name = rawName || "Player";
     const clientId = (url.searchParams.get("clientId") || name).trim().slice(0, 64);
+    const requestedIp = (url.searchParams.get("ip") || "").trim();
     const now = Date.now();
 
     let reusedIp: string | null = null;
@@ -150,7 +164,13 @@ export class LanSwitch extends DurableObject<Env> {
     const pair = new WebSocketPair();
     const [client, server] = Object.values(pair);
 
-    const assignedIp = this.allocateIp(reusedIp, closingSockets);
+    // Derive deterministic static IP from clientId (range 10.66.0.10..250) so peers never swap IPs
+    const idHash = await sha256Bytes(`cflan-ip:${clientId}`);
+    const deterministicOctet = 10 + (((idHash[0] << 8) | idHash[1]) % 241);
+    const deterministicIp = `10.66.0.${deterministicOctet}`;
+    const preferredIp = isValidLanIp(requestedIp) ? requestedIp : (reusedIp ?? deterministicIp);
+
+    const assignedIp = this.allocateIp(preferredIp, deterministicOctet, closingSockets);
     if (!assignedIp) {
       return new Response("Virtual LAN is full (max 254 peers)", { status: 503 });
     }
@@ -207,7 +227,7 @@ export class LanSwitch extends DurableObject<Env> {
     }
   }
 
-  private allocateIp(preferredIp: string | null, skip: Set<WebSocket>): string | null {
+  private allocateIp(preferredIp: string, startOctet: number, skip: Set<WebSocket>): string | null {
     const used = new Set<string>();
     for (const ws of this.ctx.getWebSockets()) {
       if (skip.has(ws) || ws.readyState !== WebSocket.OPEN) continue;
@@ -217,6 +237,12 @@ export class LanSwitch extends DurableObject<Env> {
 
     if (preferredIp && !used.has(preferredIp)) {
       return preferredIp;
+    }
+
+    for (let offset = 0; offset < 241; offset++) {
+      const octet = 10 + ((startOctet - 10 + offset) % 241);
+      const candidate = `10.66.0.${octet}`;
+      if (!used.has(candidate)) return candidate;
     }
 
     for (let i = 1; i <= 254; i++) {

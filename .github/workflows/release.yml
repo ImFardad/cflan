@@ -1,0 +1,63 @@
+name: Build & Release cflan
+
+on:
+  push:
+    branches: [main]
+    tags: ["v*"]
+  pull_request:
+    branches: [main]
+  workflow_dispatch:
+
+permissions:
+  contents: write
+
+jobs:
+  worker-typecheck:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-node@v4
+        with:
+          node-version: "22"
+          cache: "npm"
+          cache-dependency-path: worker/package-lock.json
+      - name: Install & Typecheck Worker
+        working-directory: worker
+        run: |
+          npm ci
+          npm run typecheck
+
+  build-windows-client:
+    runs-on: windows-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-go@v5
+        with:
+          go-version: "1.23"
+          cache-dependency-path: client/go.sum
+      - name: Run Go tests
+        working-directory: client
+        run: go test -v ./...
+      - name: Build cflan.exe
+        working-directory: client
+        run: go build -ldflags="-s -w" -o cflan.exe .
+      - name: Upload cflan.exe artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: cflan-windows-amd64
+          path: client/cflan.exe
+
+  release:
+    needs: [worker-typecheck, build-windows-client]
+    if: startsWith(github.ref, 'refs/tags/v')
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/download-artifact@v4
+        with:
+          name: cflan-windows-amd64
+          path: dist
+      - name: Publish GitHub Release
+        uses: softprops/action-gh-release@v2
+        with:
+          generate_release_notes: true
+          files: dist/cflan.exe
