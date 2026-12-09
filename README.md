@@ -5,7 +5,7 @@ A lightweight, low-latency **Virtual LAN (VLAN)** for Windows LAN gaming powered
 ## Features (v1.3.0)
 
 - **Static Deterministic Virtual IPs:** Each device gets a deterministic IP in `10.66.0.10–250` derived from its `clientId` (or pass `--ip 10.66.0.x`), so friends **never swap IPs** across reconnects or restarts.
-- **Clean Cloudflare IP Scanner & Fast Failover:** Scans diverse Cloudflare edge IPs on startup (`--scan`, or pin manually with `--cf-ip`), rotates automatically on drop, and detects dead TCP sockets in **~7 seconds** instead of waiting 26s for Windows TCP timeouts.
+- **Clean Cloudflare IP Support (Opt-in):** Uses standard DNS by default for maximum stability; optionally pass `--scan` to probe Cloudflare edge IPs or `--cf-ip <ip>` to pin a known good IP, and detects stalled sockets in **12 seconds** instead of waiting 26s for Windows TCP timeouts.
 - **Custom Domain Ready:** Supports both `*.workers.dev` and your own Cloudflare Custom Domain (`--url https://lan.yourdomain.com`).
 - **OS Noise Filtering & Windows Firewall Auto-Setup:** Filters out Windows IGMP/mDNS/SSDP/APIPA chatter, sets `cflan0` metric to `5`, and marks the adapter `Private` so LAN games and ICMP pings aren't blocked.
 - **Duplicate & Stale Peer Cleanup:** Evicts inactive/zombie connections within 6–10 seconds and replaces stale same-device sessions immediately (also supports `--reset` to clear a room on connect).

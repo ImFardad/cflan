@@ -34,7 +34,7 @@ import (
 var wintunDLL []byte
 
 const (
-	appVersion = "1.3.0"
+	appVersion = "1.3.1"
 
 	msgPacket   = 0x01
 	msgPeers    = 0x02
@@ -46,8 +46,8 @@ const (
 	tunName = "cflan0"
 	tunMTU  = 1420
 
-	readDeadWindow  = 7 * time.Second
-	writeDeadWindow = 6 * time.Second
+	readDeadWindow  = 12 * time.Second
+	writeDeadWindow = 8 * time.Second
 
 	ansiReset  = "\033[0m"
 	ansiBold   = "\033[1m"
@@ -697,7 +697,7 @@ func main() {
 	nameFlag := flag.String("name", "", "Device name shown to peers")
 	ipFlag := flag.String("ip", "", "Optional static LAN IP (e.g. 10.66.0.10)")
 	cfIPFlag := flag.String("cf-ip", "", "Optional clean Cloudflare IP to connect through")
-	scanFlag := flag.Bool("scan", true, "Auto-scan clean Cloudflare IPs on startup")
+	scanFlag := flag.Bool("scan", false, "Scan clean Cloudflare IPs on startup (opt-in)")
 	resetFlag := flag.Bool("reset", false, "Clear stale sessions in the room before connecting")
 	flag.Parse()
 
@@ -781,10 +781,10 @@ func main() {
 	dialHeaders.Set("Authorization", "Bearer "+password)
 
 	connectOnce := func(edgeIP string) (*wsSession, PeersPayload, int, error) {
-		dialer := websocket.Dialer{
-			HandshakeTimeout: 10 * time.Second,
-			NetDialContext:   makePinnedDialContext(edgeIP, port),
-		}
+	dialer := websocket.Dialer{
+		HandshakeTimeout: 8 * time.Second,
+		NetDialContext:   makePinnedDialContext(edgeIP, port),
+	}
 		if isTLS {
 			dialer.TLSClientConfig = &tls.Config{ServerName: host}
 		}
