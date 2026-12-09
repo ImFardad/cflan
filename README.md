@@ -2,6 +2,13 @@
 
 A lightweight, low-latency **Virtual LAN (VLAN)** for Windows LAN gaming powered by **Cloudflare Workers + Durable Objects** (free tier) and a native **Go + Wintun** client.
 
+## Features (v1.1.0)
+
+- **Auto-Reconnect & Persistent Virtual IP:** Keeps the `cflan0` adapter alive and automatically reconnects if your internet or proxy blips, preserving your `10.66.0.x` IP.
+- **Duplicate & Stale Peer Cleanup:** Reconnecting replaces any previous session from the same device, and inactive/ghost peers are automatically evicted after 20 seconds.
+- **Live Terminal Dashboard & Peer Ping:** Colorized TUI showing your virtual IP, Cloudflare edge datacenter, traffic stats, connected devices, and real-time **end-to-end ping to every peer** (even if Windows Firewall blocks ICMP).
+- **Interactive Hotkeys:** `[P]` Ping all peers, `[1-9]` Ping a specific device (4x burst), `[C]` Copy your virtual IP, `[R]` Force reconnect, `[Q]` / `Ctrl+C` Quit.
+
 ## Architecture
 
 - **Server (`worker/`)**: Cloudflare Worker + SQLite-backed Durable Object (`LanSwitch`) using the WebSocket Hibernation API. Routes raw IPv4 packets in binary frames (`10.66.0.0/24`) with zero JSON overhead on the packet path and a European `locationHint` (`eeur`).

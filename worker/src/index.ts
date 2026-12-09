@@ -8,13 +8,21 @@ export interface Env {
 interface PeerMeta {
   ip: string;
   name: string;
+  clientId: string;
   joinedAt: number;
+  lastSeen: number;
 }
 
 const MSG_PACKET = 0x01;
 const MSG_PEERS = 0x02;
 const MSG_PING = 0x03;
 const MSG_PONG = 0x04;
+const MSG_PEER_PING = 0x06;
+const MSG_PEER_PONG = 0x07;
+
+const STALE_TIMEOUT_MS = 20_000;
+const ALARM_INTERVAL_MS = 15_000;
+const TOUCH_THROTTLE_MS = 4_000;
 
 const encoder = new TextEncoder();
 
@@ -33,7 +41,6 @@ function ipBytesToString(bytes: Uint8Array, offset: number): string {
 function isBroadcastOrMulticast(bytes: Uint8Array, offset: number): boolean {
   const b0 = bytes[offset];
   const b3 = bytes[offset + 3];
-  // 255.255.255.255 or 10.66.0.255 or multicast 224.0.0.0/4
   if (b0 >= 224 && b0 <= 239) return true;
   if (b0 === 255 && bytes[offset + 1] === 255 && bytes[offset + 2] === 255 && b3 === 255) return true;
   if (b0 === 10 && bytes[offset + 1] === 66 && bytes[offset + 2] === 0 && b3 === 255) return true;
@@ -45,9 +52,12 @@ export default {
     const url = new URL(request.url);
 
     if (url.pathname === "/" || url.pathname === "/ping") {
+      const cf = (request as Request & { cf?: { colo?: string } }).cf;
       return Response.json({
         ok: true,
         service: "cflan-switch",
+        version: "1.1.0",
+        colo: cf?.colo ?? "unknown",
         ts: Date.now(),
       });
     }
@@ -69,8 +79,6 @@ export default {
         return new Response("Invalid password", { status: 403 });
       }
 
-      // Derive isolated room ID from password so even without a global secret,
-      // only peers with the same password share a virtual LAN.
       const roomHash = await sha256Hex(`cflan-room:${password}`);
       const id = env.LAN_SWITCH.idFromName(roomHash);
       const stub = env.LAN_SWITCH.get(id, { locationHint: "eeur" });
@@ -87,11 +95,49 @@ export class LanSwitch extends DurableObject<Env> {
     const url = new URL(request.url);
     const rawName = (url.searchParams.get("name") || "Player").trim().slice(0, 32);
     const name = rawName || "Player";
+    const clientId = (url.searchParams.get("clientId") || name).trim().slice(0, 64);
+    const now = Date.now();
+
+    // Evict stale sockets and replace any duplicate active session for the same clientId
+    let reusedIp: string | null = null;
+    const closingSockets = new Set<WebSocket>();
+    for (const existing of this.ctx.getWebSockets()) {
+      const meta = existing.deserializeAttachment() as PeerMeta | null;
+      if (!meta) {
+        closingSockets.add(existing);
+        try {
+          existing.close(1000, "Invalid session");
+        } catch {
+          // ignore
+        }
+        continue;
+      }
+
+      const isStale = now - meta.lastSeen > STALE_TIMEOUT_MS;
+      const isDuplicate = meta.clientId === clientId;
+
+      if (isDuplicate) {
+        reusedIp = meta.ip;
+        closingSockets.add(existing);
+        try {
+          existing.close(1000, "Replaced by new connection");
+        } catch {
+          // ignore
+        }
+      } else if (isStale) {
+        closingSockets.add(existing);
+        try {
+          existing.close(1000, "Inactive timeout");
+        } catch {
+          // ignore
+        }
+      }
+    }
 
     const pair = new WebSocketPair();
     const [client, server] = Object.values(pair);
 
-    const assignedIp = this.allocateIp();
+    const assignedIp = this.allocateIp(reusedIp, closingSockets);
     if (!assignedIp) {
       return new Response("Virtual LAN is full (max 254 peers)", { status: 503 });
     }
@@ -99,23 +145,67 @@ export class LanSwitch extends DurableObject<Env> {
     const meta: PeerMeta = {
       ip: assignedIp,
       name,
-      joinedAt: Date.now(),
+      clientId,
+      joinedAt: now,
+      lastSeen: now,
     };
 
     this.ctx.acceptWebSocket(server);
     server.serializeAttachment(meta);
 
-    this.broadcastPeers();
+    await this.ensureAlarm();
+    this.broadcastPeers(closingSockets);
 
     return new Response(null, { status: 101, webSocket: client });
   }
 
-  private allocateIp(): string | null {
+  private async ensureAlarm(): Promise<void> {
+    const current = await this.ctx.storage.getAlarm();
+    if (current === null) {
+      await this.ctx.storage.setAlarm(Date.now() + ALARM_INTERVAL_MS);
+    }
+  }
+
+  async alarm(): Promise<void> {
+    const now = Date.now();
+    const closingSockets = new Set<WebSocket>();
+    let remaining = 0;
+
+    for (const ws of this.ctx.getWebSockets()) {
+      const meta = ws.deserializeAttachment() as PeerMeta | null;
+      if (!meta || now - meta.lastSeen > STALE_TIMEOUT_MS) {
+        closingSockets.add(ws);
+        try {
+          ws.close(1000, "Inactive timeout");
+        } catch {
+          // ignore
+        }
+      } else {
+        remaining++;
+      }
+    }
+
+    if (closingSockets.size > 0) {
+      this.broadcastPeers(closingSockets);
+    }
+
+    if (remaining > 0) {
+      await this.ctx.storage.setAlarm(now + ALARM_INTERVAL_MS);
+    }
+  }
+
+  private allocateIp(preferredIp: string | null, skip: Set<WebSocket>): string | null {
     const used = new Set<string>();
     for (const ws of this.ctx.getWebSockets()) {
+      if (skip.has(ws) || ws.readyState !== WebSocket.OPEN) continue;
       const meta = ws.deserializeAttachment() as PeerMeta | null;
       if (meta?.ip) used.add(meta.ip);
     }
+
+    if (preferredIp && !used.has(preferredIp)) {
+      return preferredIp;
+    }
+
     for (let i = 1; i <= 254; i++) {
       const candidate = `10.66.0.${i}`;
       if (!used.has(candidate)) return candidate;
@@ -123,12 +213,21 @@ export class LanSwitch extends DurableObject<Env> {
     return null;
   }
 
-  private broadcastPeers(): void {
-    const sockets = this.ctx.getWebSockets();
-    const peers: PeerMeta[] = [];
+  private broadcastPeers(skip: Set<WebSocket> = new Set()): void {
+    const sockets = this.ctx
+      .getWebSockets()
+      .filter((ws) => !skip.has(ws) && ws.readyState === WebSocket.OPEN);
+    const peers: Array<{ ip: string; name: string; joinedAt: number }> = [];
+
     for (const ws of sockets) {
       const meta = ws.deserializeAttachment() as PeerMeta | null;
-      if (meta) peers.push(meta);
+      if (meta) {
+        peers.push({
+          ip: meta.ip,
+          name: meta.name,
+          joinedAt: meta.joinedAt,
+        });
+      }
     }
     peers.sort((a, b) => a.joinedAt - b.joinedAt);
 
@@ -147,8 +246,16 @@ export class LanSwitch extends DurableObject<Env> {
       try {
         ws.send(frame);
       } catch {
-        // Ignore broken sockets; close handler cleans them up.
+        // Ignore broken sockets; close/alarm cleans them up.
       }
+    }
+  }
+
+  private touchPeer(ws: WebSocket, meta: PeerMeta): void {
+    const now = Date.now();
+    if (now - meta.lastSeen >= TOUCH_THROTTLE_MS) {
+      meta.lastSeen = now;
+      ws.serializeAttachment(meta);
     }
   }
 
@@ -158,9 +265,15 @@ export class LanSwitch extends DurableObject<Env> {
     const bytes = new Uint8Array(message);
     if (bytes.length < 2) return;
 
+    const senderMeta = ws.deserializeAttachment() as PeerMeta | null;
+    if (!senderMeta) return;
+
     const msgType = bytes[0];
 
     if (msgType === MSG_PING) {
+      senderMeta.lastSeen = Date.now();
+      ws.serializeAttachment(senderMeta);
+
       const pong = new Uint8Array(bytes.length);
       pong.set(bytes);
       pong[0] = MSG_PONG;
@@ -172,16 +285,37 @@ export class LanSwitch extends DurableObject<Env> {
       return;
     }
 
+    // End-to-end peer ping/pong relay: [type(1)][dstIp(4)][srcIp(4)][timestamp(8)] = 17 bytes
+    if (msgType === MSG_PEER_PING || msgType === MSG_PEER_PONG) {
+      if (bytes.length !== 17) return;
+      this.touchPeer(ws, senderMeta);
+
+      const srcIp = ipBytesToString(bytes, 5);
+      if (srcIp !== senderMeta.ip) return;
+
+      const dstIp = ipBytesToString(bytes, 1);
+      for (const target of this.ctx.getWebSockets()) {
+        if (target === ws || target.readyState !== WebSocket.OPEN) continue;
+        const targetMeta = target.deserializeAttachment() as PeerMeta | null;
+        if (targetMeta && targetMeta.ip === dstIp) {
+          try {
+            target.send(bytes);
+          } catch {
+            // ignore
+          }
+          break;
+        }
+      }
+      return;
+    }
+
     if (msgType === MSG_PACKET) {
-      // Minimum IPv4 header is 20 bytes (+ 1 byte framing header = 21)
       if (bytes.length < 21) return;
       const version = bytes[1] >> 4;
       if (version !== 4) return;
 
-      const senderMeta = ws.deserializeAttachment() as PeerMeta | null;
-      if (!senderMeta) return;
+      this.touchPeer(ws, senderMeta);
 
-      // Enforce source IP spoofing check: packet src IP (offset 1+12..15) must match senderMeta.ip
       const srcIp = ipBytesToString(bytes, 13);
       if (srcIp !== senderMeta.ip) return;
 
@@ -189,7 +323,7 @@ export class LanSwitch extends DurableObject<Env> {
       const dstIp = broadcast ? "" : ipBytesToString(bytes, 17);
 
       for (const target of this.ctx.getWebSockets()) {
-        if (target === ws) continue;
+        if (target === ws || target.readyState !== WebSocket.OPEN) continue;
         if (broadcast) {
           try {
             target.send(bytes);
@@ -217,7 +351,7 @@ export class LanSwitch extends DurableObject<Env> {
     } catch {
       // ignore
     }
-    this.broadcastPeers();
+    this.broadcastPeers(new Set([ws]));
   }
 
   async webSocketError(ws: WebSocket): Promise<void> {
@@ -226,6 +360,6 @@ export class LanSwitch extends DurableObject<Env> {
     } catch {
       // ignore
     }
-    this.broadcastPeers();
+    this.broadcastPeers(new Set([ws]));
   }
 }

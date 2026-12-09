@@ -8,7 +8,8 @@ const https = require("https");
 const { spawnSync } = require("child_process");
 
 const REPO = "ImFardad/cflan";
-const RELEASE_URL = `https://github.com/${REPO}/releases/latest/download/cflan.exe`;
+const pkgVersion = require("../package.json").version;
+const RELEASE_URL = `https://github.com/${REPO}/releases/download/v${pkgVersion}/cflan.exe`;
 
 function downloadFile(url, dest, redirects = 0) {
   return new Promise((resolve, reject) => {
@@ -50,20 +51,26 @@ async function main() {
   const localExe = path.join(__dirname, "..", "client", "cflan.exe");
   const cacheDir = path.join(os.homedir(), ".cflan");
   const cachedExe = path.join(cacheDir, "cflan.exe");
+  const versionFile = path.join(cacheDir, "version");
 
-  let exePath = fs.existsSync(localExe) ? localExe : cachedExe;
-
-  if (!fs.existsSync(exePath)) {
-    fs.mkdirSync(cacheDir, { recursive: true });
-    console.log(`[*] Downloading cflan.exe from ${REPO} releases...`);
-    try {
-      await downloadFile(RELEASE_URL, cachedExe);
-      exePath = cachedExe;
-    } catch (err) {
-      console.error(`[!] Failed to download cflan.exe: ${err.message}`);
-      console.error(`    You can also download it manually from: https://github.com/${REPO}/releases`);
-      process.exit(1);
+  let exePath = localExe;
+  if (!fs.existsSync(localExe)) {
+    const cachedVersion = fs.existsSync(versionFile)
+      ? fs.readFileSync(versionFile, "utf8").trim()
+      : "";
+    if (!fs.existsSync(cachedExe) || cachedVersion !== pkgVersion) {
+      fs.mkdirSync(cacheDir, { recursive: true });
+      console.log(`[*] Downloading cflan.exe v${pkgVersion} from ${REPO} releases...`);
+      try {
+        await downloadFile(RELEASE_URL, cachedExe);
+        fs.writeFileSync(versionFile, pkgVersion, "utf8");
+      } catch (err) {
+        console.error(`[!] Failed to download cflan.exe: ${err.message}`);
+        console.error(`    You can also download it manually from: https://github.com/${REPO}/releases`);
+        process.exit(1);
+      }
     }
+    exePath = cachedExe;
   }
 
   const result = spawnSync(exePath, process.argv.slice(2), {
