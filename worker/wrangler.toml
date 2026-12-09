@@ -1,0 +1,12 @@
+name = "cflan-switch"
+main = "src/index.ts"
+compatibility_date = "2025-04-01"
+
+[durable_objects]
+bindings = [
+  { name = "LAN_SWITCH", class_name = "LanSwitch" }
+]
+
+[[migrations]]
+tag = "v1"
+new_sqlite_classes = ["LanSwitch"]

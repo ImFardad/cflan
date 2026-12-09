@@ -1,0 +1,15 @@
+{
+  "name": "cflan",
+  "version": "1.0.0",
+  "description": "Low-latency Windows Virtual LAN over Cloudflare Workers & Wintun",
+  "bin": {
+    "cflan": "./bin/cflan.js"
+  },
+  "os": ["win32"],
+  "keywords": ["cloudflare", "workers", "virtual-lan", "gaming", "wintun", "vpn"],
+  "license": "MIT",
+  "repository": {
+    "type": "git",
+    "url": "https://github.com/ImFardad/cflan.git"
+  }
+}
