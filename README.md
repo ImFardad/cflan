@@ -2,15 +2,14 @@
 
 A lightweight, low-latency **Virtual LAN (VLAN)** for Windows LAN gaming powered by **Cloudflare Workers + Durable Objects** (free tier) and a native **Go + Wintun** client.
 
-## Features (v1.3.0)
+## Features (v1.3.2)
 
 - **Static Deterministic Virtual IPs:** Each device gets a deterministic IP in `10.66.0.10–250` derived from its `clientId` (or pass `--ip 10.66.0.x`), so friends **never swap IPs** across reconnects or restarts.
-- **Clean Cloudflare IP Support (Opt-in):** Uses standard DNS by default for maximum stability; optionally pass `--scan` to probe Cloudflare edge IPs or `--cf-ip <ip>` to pin a known good IP, and detects stalled sockets in **12 seconds** instead of waiting 26s for Windows TCP timeouts.
-- **Custom Domain Ready:** Supports both `*.workers.dev` and your own Cloudflare Custom Domain (`--url https://lan.yourdomain.com`).
+- **Custom Domain Ready:** Uses standard DNS directly to your Cloudflare Custom Domain (`--url https://lan.yourdomain.com`) or `workers.dev` URL with zero extra probing.
 - **OS Noise Filtering & Windows Firewall Auto-Setup:** Filters out Windows IGMP/mDNS/SSDP/APIPA chatter, sets `cflan0` metric to `5`, and marks the adapter `Private` so LAN games and ICMP pings aren't blocked.
-- **Duplicate & Stale Peer Cleanup:** Evicts inactive/zombie connections within 6–10 seconds and replaces stale same-device sessions immediately (also supports `--reset` to clear a room on connect).
-- **Live Terminal Dashboard & Peer Ping:** Colorized TUI showing your virtual IP, active Cloudflare edge IP/colo, reconnect counter, traffic stats, connected devices, and real-time **end-to-end ping to every peer**.
-- **Interactive Hotkeys:** `[P]` Ping all peers, `[1-9]` Ping a specific device (4x burst with loss/min/avg/max), `[C]` Copy your virtual IP, `[R]` Switch edge IP & reconnect, `[Q]` / `Ctrl+C` Quit.
+- **Duplicate & Stale Peer Cleanup:** Evicts inactive/zombie connections after 35 seconds (while client detects dead sockets in 18s) and replaces stale same-device sessions immediately (also supports `--reset` to clear a room on connect).
+- **Live Terminal Dashboard & Peer Ping:** Colorized TUI showing your virtual IP, Cloudflare edge datacenter, reconnect counter, traffic stats, connected devices, and real-time **end-to-end ping to every peer**.
+- **Interactive Hotkeys:** `[P]` Ping all peers, `[1-9]` Ping a specific device (4x burst with loss/min/avg/max), `[C]` Copy your virtual IP, `[R]` Reconnect, `[Q]` / `Ctrl+C` Quit.
 - **GitHub Actions CI/CD:** Automatically tests, builds `cflan.exe`, and publishes GitHub Releases on every `v*` tag.
 
 ## Architecture

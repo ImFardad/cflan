@@ -4,7 +4,6 @@ import (
 	"bufio"
 	"bytes"
 	"crypto/rand"
-	"crypto/tls"
 	_ "embed"
 	"encoding/binary"
 	"encoding/hex"
@@ -34,7 +33,7 @@ import (
 var wintunDLL []byte
 
 const (
-	appVersion = "1.3.1"
+	appVersion = "1.3.2"
 
 	msgPacket   = 0x01
 	msgPeers    = 0x02
@@ -46,7 +45,7 @@ const (
 	tunName = "cflan0"
 	tunMTU  = 1420
 
-	readDeadWindow  = 12 * time.Second
+	readDeadWindow  = 18 * time.Second
 	writeDeadWindow = 8 * time.Second
 
 	ansiReset  = "\033[0m"
@@ -170,7 +169,6 @@ type AppState struct {
 	renderMu    sync.Mutex
 	workerURL   string
 	colo        string
-	edgeIP      string
 	selfIP      string
 	selfIP4     [4]byte
 	selfName    string
@@ -287,32 +285,24 @@ func configureWindowsIP(ifaceName, ip string) error {
 	return nil
 }
 
-func normalizeURLs(raw, deviceName, clientID, preferredIP string) (wsURL string, httpBase string, host string, port string, isTLS bool, err error) {
+func normalizeURLs(raw, deviceName, clientID, preferredIP string) (wsURL string, httpBase string, err error) {
 	raw = strings.TrimSpace(raw)
 	if !strings.Contains(raw, "://") {
 		raw = "https://" + raw
 	}
 	u, err := url.Parse(raw)
 	if err != nil {
-		return "", "", "", "", false, err
+		return "", "", err
 	}
 	switch u.Scheme {
 	case "https", "wss":
 		httpBase = "https://" + u.Host
 		u.Scheme = "wss"
-		isTLS = true
-		port = "443"
 	case "http", "ws":
 		httpBase = "http://" + u.Host
 		u.Scheme = "ws"
-		isTLS = false
-		port = "80"
 	default:
-		return "", "", "", "", false, fmt.Errorf("unsupported URL scheme: %s", u.Scheme)
-	}
-	host = u.Hostname()
-	if p := u.Port(); p != "" {
-		port = p
+		return "", "", fmt.Errorf("unsupported URL scheme: %s", u.Scheme)
 	}
 	if u.Path == "" || u.Path == "/" {
 		u.Path = "/ws"
@@ -324,19 +314,11 @@ func normalizeURLs(raw, deviceName, clientID, preferredIP string) (wsURL string,
 		q.Set("ip", preferredIP)
 	}
 	u.RawQuery = q.Encode()
-	return u.String(), httpBase, host, port, isTLS, nil
+	return u.String(), httpBase, nil
 }
 
-func fetchWorkerColo(httpBase, host, port, edgeIP string) string {
-	tr := &http.Transport{
-		DialContext: makePinnedDialContext(edgeIP, port),
-	}
-	if strings.HasPrefix(httpBase, "https://") {
-		tr.TLSClientConfig = &tls.Config{ServerName: host}
-	}
-	defer tr.CloseIdleConnections()
-
-	client := &http.Client{Transport: tr, Timeout: 4 * time.Second}
+func fetchWorkerColo(httpBase string) string {
+	client := &http.Client{Timeout: 4 * time.Second}
 	resp, err := client.Get(httpBase + "/ping")
 	if err != nil {
 		return ""
@@ -353,21 +335,13 @@ func fetchWorkerColo(httpBase, host, port, edgeIP string) string {
 	return info.Colo
 }
 
-func resetWorkerRoom(httpBase, host, port, edgeIP, password string) error {
-	tr := &http.Transport{
-		DialContext: makePinnedDialContext(edgeIP, port),
-	}
-	if strings.HasPrefix(httpBase, "https://") {
-		tr.TLSClientConfig = &tls.Config{ServerName: host}
-	}
-	defer tr.CloseIdleConnections()
-
+func resetWorkerRoom(httpBase, password string) error {
 	req, err := http.NewRequest("POST", httpBase+"/reset", nil)
 	if err != nil {
 		return err
 	}
 	req.Header.Set("Authorization", "Bearer "+password)
-	client := &http.Client{Transport: tr, Timeout: 6 * time.Second}
+	client := &http.Client{Timeout: 6 * time.Second}
 	resp, err := client.Do(req)
 	if err != nil {
 		return err
@@ -470,7 +444,6 @@ func renderUI(state *AppState) {
 	selfName := state.selfName
 	workerURL := state.workerURL
 	colo := state.colo
-	edgeIP := state.edgeIP
 	rtt := state.rttMs
 	statusText := state.statusText
 	connAt := state.connectedAt
@@ -495,16 +468,9 @@ func renderUI(state *AppState) {
 		badge = ansiYellow + ansiBold + "◌ " + statusText + ansiReset
 	}
 
-	edgeMeta := ""
-	if colo != "" || edgeIP != "" {
-		parts := make([]string, 0, 2)
-		if colo != "" {
-			parts = append(parts, colo)
-		}
-		if edgeIP != "" {
-			parts = append(parts, edgeIP)
-		}
-		edgeMeta = fmt.Sprintf(" %s(%s)%s", ansiDim, strings.Join(parts, " @ "), ansiReset)
+	coloInfo := ""
+	if colo != "" {
+		coloInfo = fmt.Sprintf(" %s(Edge: %s)%s", ansiDim, colo, ansiReset)
 	}
 
 	var estPeer string
@@ -518,7 +484,7 @@ func renderUI(state *AppState) {
 	out.WriteString(fmt.Sprintf("  %s⚡ cflan v%s%s  ─  Cloudflare Workers Virtual LAN   [%s]\n",
 		ansiBold+ansiWhite, appVersion, ansiReset, badge))
 	out.WriteString(fmt.Sprintf("%s├────────────────────────────────────────────────────────────────────┤%s\n", ansiCyan, ansiReset))
-	out.WriteString(fmt.Sprintf("  %sWorker      :%s %s%s\n", ansiDim, ansiReset, workerURL, edgeMeta))
+	out.WriteString(fmt.Sprintf("  %sWorker      :%s %s%s\n", ansiDim, ansiReset, workerURL, coloInfo))
 	out.WriteString(fmt.Sprintf("  %sDevice      :%s %s  %s│%s  %sAdapter:%s %s (%s/24)\n",
 		ansiDim, ansiReset, selfName, ansiDim, ansiReset, ansiDim, ansiReset, tunName, selfIP))
 	out.WriteString(fmt.Sprintf("  %sYour LAN IP :%s %s%s%s  %s│%s  %sUptime:%s %s  %s│%s  %sReconnects:%s %d\n",
@@ -552,7 +518,7 @@ func renderUI(state *AppState) {
 	}
 
 	out.WriteString(fmt.Sprintf("%s├────────────────────────────────────────────────────────────────────┤%s\n", ansiCyan, ansiReset))
-	out.WriteString(fmt.Sprintf("  %sHotkeys:%s %s[P]%s Ping All  %s[1-9]%s Ping #  %s[C]%s Copy IP  %s[R]%s Switch IP  %s[Q]%s Quit\n",
+	out.WriteString(fmt.Sprintf("  %sHotkeys:%s %s[P]%s Ping All  %s[1-9]%s Ping #  %s[C]%s Copy IP  %s[R]%s Reconnect  %s[Q]%s Quit\n",
 		ansiDim, ansiReset,
 		ansiBold+ansiCyan, ansiReset,
 		ansiBold+ansiCyan, ansiReset,
@@ -696,8 +662,6 @@ func main() {
 	passFlag := flag.String("password", "", "Virtual LAN room password")
 	nameFlag := flag.String("name", "", "Device name shown to peers")
 	ipFlag := flag.String("ip", "", "Optional static LAN IP (e.g. 10.66.0.10)")
-	cfIPFlag := flag.String("cf-ip", "", "Optional clean Cloudflare IP to connect through")
-	scanFlag := flag.Bool("scan", false, "Scan clean Cloudflare IPs on startup (opt-in)")
 	resetFlag := flag.Bool("reset", false, "Clear stale sessions in the room before connecting")
 	flag.Parse()
 
@@ -724,71 +688,31 @@ func main() {
 	}
 	clientID := getOrCreateClientID()
 
-	rawURL := promptIfEmpty(*urlFlag, "Worker URL (e.g. https://cflan-switch.xxx.workers.dev)")
+	rawURL := promptIfEmpty(*urlFlag, "Worker URL (e.g. https://lan.yourdomain.com)")
 	password := promptIfEmpty(*passFlag, "Room Password")
 
-	wsURL, httpBase, host, port, isTLS, err := normalizeURLs(rawURL, deviceName, clientID, strings.TrimSpace(*ipFlag))
+	wsURL, httpBase, err := normalizeURLs(rawURL, deviceName, clientID, strings.TrimSpace(*ipFlag))
 	if err != nil {
 		fmt.Fprintf(os.Stderr, "%s[!] Invalid Worker URL: %v%s\n", ansiRed, err, ansiReset)
 		pauseBeforeExit()
 		os.Exit(1)
 	}
 
-	// Build candidate Clean Cloudflare IP list
-	var edgeIPs []string
-	var edgeIdx int
-	if pinned := strings.TrimSpace(*cfIPFlag); pinned != "" {
-		edgeIPs = []string{pinned}
-		fmt.Printf("[*] Using pinned Cloudflare IP: %s\n", pinned)
-	} else if isTLS && *scanFlag {
-		fmt.Printf("[*] Scanning clean Cloudflare edge IPs for %s ...\n", host)
-		results := scanCleanCloudflareIPs(host, port)
-		for _, r := range results {
-			edgeIPs = append(edgeIPs, r.ip)
-		}
-		if len(results) > 0 {
-			fmt.Printf("[*] Found %d clean edge IPs. Best: %s (%d ms, Edge: %s)\n",
-				len(results), results[0].ip, results[0].rttMs, results[0].colo)
-		} else {
-			fmt.Println("[!] Clean IP scan returned no results; falling back to system DNS.")
-		}
-	}
-
-	currentEdgeIP := func() string {
-		if len(edgeIPs) == 0 {
-			return ""
-		}
-		return edgeIPs[edgeIdx%len(edgeIPs)]
-	}
-	rotateEdgeIP := func() string {
-		if len(edgeIPs) <= 1 {
-			return currentEdgeIP()
-		}
-		edgeIdx = (edgeIdx + 1) % len(edgeIPs)
-		return edgeIPs[edgeIdx]
-	}
-
 	if *resetFlag {
 		fmt.Println("[*] Resetting room sessions...")
-		_ = resetWorkerRoom(httpBase, host, port, currentEdgeIP(), password)
+		_ = resetWorkerRoom(httpBase, password)
 	}
 
 	state := newAppState(httpBase, deviceName)
-	state.edgeIP = currentEdgeIP()
-	state.colo = fetchWorkerColo(httpBase, host, port, state.edgeIP)
+	state.colo = fetchWorkerColo(httpBase)
 
 	dialHeaders := http.Header{}
 	dialHeaders.Set("Authorization", "Bearer "+password)
-
-	connectOnce := func(edgeIP string) (*wsSession, PeersPayload, int, error) {
 	dialer := websocket.Dialer{
-		HandshakeTimeout: 8 * time.Second,
-		NetDialContext:   makePinnedDialContext(edgeIP, port),
+		HandshakeTimeout: 10 * time.Second,
 	}
-		if isTLS {
-			dialer.TLSClientConfig = &tls.Config{ServerName: host}
-		}
 
+	connectOnce := func() (*wsSession, PeersPayload, int, error) {
 		conn, resp, err := dialer.Dial(wsURL, dialHeaders)
 		if err != nil {
 			code := 0
@@ -817,12 +741,7 @@ func main() {
 	}
 
 	fmt.Printf("[*] Connecting to %s ...\n", httpBase)
-	firstSess, initPayload, statusCode, err := connectOnce(state.edgeIP)
-	if err != nil && len(edgeIPs) > 1 {
-		// Try next clean IP immediately if first one failed
-		state.edgeIP = rotateEdgeIP()
-		firstSess, initPayload, statusCode, err = connectOnce(state.edgeIP)
-	}
+	firstSess, initPayload, statusCode, err := connectOnce()
 	if err != nil {
 		if statusCode == 401 || statusCode == 403 {
 			fmt.Fprintf(os.Stderr, "%s[!] Authentication failed (HTTP %d): invalid room password.%s\n", ansiRed, statusCode, ansiReset)
@@ -919,7 +838,7 @@ func main() {
 				}
 				renderUI(state)
 			case ch == 'r' || ch == 'R':
-				state.addLog("Switching edge IP & reconnecting...")
+				state.addLog("Manual reconnect requested...")
 				if s := state.activeWS.Load(); s != nil {
 					s.close()
 				}
@@ -1124,12 +1043,10 @@ func main() {
 		}
 
 		state.reconnects.Add(1)
-		nextIP := rotateEdgeIP()
 		state.mu.Lock()
-		state.edgeIP = nextIP
 		state.statusText = fmt.Sprintf("RECONNECTING (%v)", backoff)
 		state.mu.Unlock()
-		state.addLog(fmt.Sprintf("Link stalled/dropped (%v). Switching IP...", err))
+		state.addLog(fmt.Sprintf("Disconnected (%v). Reconnecting...", err))
 		renderUI(state)
 
 		for {
@@ -1140,7 +1057,7 @@ func main() {
 			case <-time.After(backoff):
 			}
 
-			sess, payload, code, dialErr := connectOnce(nextIP)
+			sess, payload, code, dialErr := connectOnce()
 			if dialErr != nil {
 				if code == 401 || code == 403 {
 					state.addLog("Auth rejected (invalid password). Exiting.")
@@ -1149,15 +1066,13 @@ func main() {
 					pauseBeforeExit()
 					return
 				}
-				nextIP = rotateEdgeIP()
 				if backoff < 3*time.Second {
 					backoff += 500 * time.Millisecond
 				}
 				state.mu.Lock()
-				state.edgeIP = nextIP
 				state.statusText = fmt.Sprintf("RETRY IN %v", backoff)
 				state.mu.Unlock()
-				state.addLog(fmt.Sprintf("Reconnect failed (%v), trying next IP...", dialErr))
+				state.addLog(fmt.Sprintf("Reconnect failed (%v). Retrying...", dialErr))
 				renderUI(state)
 				continue
 			}
@@ -1180,11 +1095,7 @@ func main() {
 
 			state.connected.Store(true)
 			state.activeWS.Store(sess)
-			if nextIP != "" {
-				state.addLog(fmt.Sprintf("Reconnected (%s via %s)", payload.SelfIP, nextIP))
-			} else {
-				state.addLog(fmt.Sprintf("Reconnected (%s)", payload.SelfIP))
-			}
+			state.addLog(fmt.Sprintf("Reconnected (%s)", payload.SelfIP))
 			currentSess = sess
 			break
 		}

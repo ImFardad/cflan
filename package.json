@@ -1,6 +1,6 @@
 {
   "name": "cflan",
-  "version": "1.3.1",
+  "version": "1.3.2",
   "description": "Low-latency Windows Virtual LAN over Cloudflare Workers & Wintun",
   "bin": {
     "cflan": "./bin/cflan.js"

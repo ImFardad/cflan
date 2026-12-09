@@ -20,8 +20,8 @@ const MSG_PONG = 0x04;
 const MSG_PEER_PING = 0x06;
 const MSG_PEER_PONG = 0x07;
 
-const STALE_TIMEOUT_MS = 10_000;
-const ALARM_INTERVAL_MS = 6_000;
+const STALE_TIMEOUT_MS = 35_000;
+const ALARM_INTERVAL_MS = 15_000;
 const TOUCH_THROTTLE_MS = 3_000;
 
 const encoder = new TextEncoder();
@@ -75,7 +75,7 @@ export default {
       return Response.json({
         ok: true,
         service: "cflan-switch",
-        version: "1.3.0",
+        version: "1.3.2",
         colo: cf?.colo ?? "unknown",
         ts: Date.now(),
       });
