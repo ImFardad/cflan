@@ -4,6 +4,7 @@ import (
 	"net"
 	"strings"
 	"testing"
+	"time"
 )
 
 func TestShouldForwardIPv4(t *testing.T) {
@@ -71,5 +72,24 @@ func TestDiagnosticReport(t *testing.T) {
 	}
 	if !strings.Contains(report, "172.67.183.101") || !strings.Contains(report, "Per-Port Reliability") {
 		t.Fatalf("missing reliability breakdown in report:\n%s", report)
+	}
+}
+
+func TestPickBestLanePrefersFreshAndYoung(t *testing.T) {
+	s := newAppState("https://lan.imfardad.ir", "TestPC", 3)
+	now := time.Now()
+
+	stale := &wsLane{id: 1, port: 443, createdAt: now.Add(-15 * time.Second), done: make(chan struct{}), txCh: make(chan []byte, 256)}
+	stale.rttMs.Store(100)
+	stale.lastPongNano.Store(now.Add(-4 * time.Second).UnixNano()) // stalled 4s ago
+
+	fresh := &wsLane{id: 2, port: 8443, createdAt: now.Add(-3 * time.Second), done: make(chan struct{}), txCh: make(chan []byte, 256)}
+	fresh.rttMs.Store(135)
+	fresh.lastPongNano.Store(now.Add(-200 * time.Millisecond).UnixNano())
+
+	s.lanes = []*wsLane{stale, fresh}
+	picked := s.pickBestLane()
+	if picked == nil || picked.id != 2 {
+		t.Fatalf("expected fresh lane 2, got %+v", picked)
 	}
 }

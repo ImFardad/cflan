@@ -36,7 +36,7 @@ import (
 var wintunDLL []byte
 
 const (
-	appVersion = "1.5.1"
+	appVersion = "1.5.2"
 
 	msgPacket   = 0x01
 	msgPeers    = 0x02
@@ -357,6 +357,8 @@ func (s *AppState) pickBestLane() *wsLane {
 	s.lanesMu.RLock()
 	defer s.lanesMu.RUnlock()
 
+	var bestFresh *wsLane
+	var bestFreshScore int64 = 1<<62 - 1
 	var bestHealthy *wsLane
 	var bestHealthyRTT int64 = 1<<62 - 1
 	var fallbackOpen *wsLane
@@ -372,14 +374,33 @@ func (s *AppState) pickBestLane() *wsLane {
 			continue
 		}
 		rtt := l.rttMs.Load()
-		score := rtt
-		if score <= 0 {
-			score = 500
+		base := rtt
+		if base <= 0 {
+			base = 500
 		}
-		if bestHealthy == nil || score < bestHealthyRTT {
+		if bestHealthy == nil || base < bestHealthyRTT {
 			bestHealthy = l
-			bestHealthyRTT = score
+			bestHealthyRTT = base
 		}
+
+		// Prefer lanes that replied within 3s and are younger than 12s
+		pongAge := now - l.lastPongNano.Load()
+		if pongAge <= int64(3*time.Second) {
+			score := base
+			if time.Since(l.createdAt) >= 12*time.Second {
+				score += 150
+			}
+			if len(l.txCh) > 200 {
+				score += 200
+			}
+			if bestFresh == nil || score < bestFreshScore {
+				bestFresh = l
+				bestFreshScore = score
+			}
+		}
+	}
+	if bestFresh != nil {
+		return bestFresh
 	}
 	if bestHealthy != nil {
 		return bestHealthy
@@ -1562,7 +1583,14 @@ func main() {
 	manualRotateCh := make(chan struct{}, 1)
 	if handoverSec > 0 {
 		go func() {
-			ticker := time.NewTicker(time.Duration(handoverSec) * time.Second)
+			checkEvery := time.Duration(handoverSec) * time.Second / 2
+			if checkEvery > 6*time.Second {
+				checkEvery = 6 * time.Second
+			}
+			if checkEvery < 3*time.Second {
+				checkEvery = 3 * time.Second
+			}
+			ticker := time.NewTicker(checkEvery)
 			defer ticker.Stop()
 			for {
 				select {
