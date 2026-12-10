@@ -2,7 +2,7 @@
 
 A lightweight, low-latency **Virtual LAN (VLAN)** for Windows LAN gaming powered by **Cloudflare Workers + Durable Objects** (free tier) and a native **Go + Wintun** client.
 
-## Features (v1.4.1)
+## Features (v1.4.2)
 
 - **Multi-Port Active Lanes + Seamless Handover:** Runs 2 concurrent WebSocket lanes by default (configurable via `--lanes`) across your domain's own DNS A records and Cloudflare HTTPS ports (`443`, `8443`, `2053`, `2083`, `2087`, `2096`), proactively rotating the oldest lane every 25s (`--handover`) onto a fresh port without dropping a single packet.
 - **Smartest-Lane Routing:** Both client and Worker automatically route traffic over the healthiest, lowest-latency lane with zero duplicate packets.
@@ -10,7 +10,7 @@ A lightweight, low-latency **Virtual LAN (VLAN)** for Windows LAN gaming powered
 - **Custom Domain Ready:** Works seamlessly with your Cloudflare Custom Domain (`--url https://lan.yourdomain.com`) or `workers.dev`.
 - **OS Noise Filtering & Windows Firewall Auto-Setup:** Filters out Windows IGMP/mDNS/SSDP/APIPA chatter, sets `cflan0` metric to `5`, and marks the adapter `Private` so LAN games and ICMP pings aren't blocked.
 - **Live Terminal Dashboard & Peer Ping:** Colorized TUI showing active port lanes (`● :443`, `● :8443`, `● :2053`), handovers, drops, virtual IPs, and real-time **end-to-end ping to every peer**.
-- **Interactive Hotkeys:** `[P]` Ping all peers, `[1-9]` Ping a specific device (4x burst with loss/min/avg/max), `[C]` Copy your virtual IP, `[R]` Rotate oldest lane onto a fresh port, `[Q]` / `Ctrl+C` Quit.
+- **Interactive Hotkeys:** `[P]` Ping all peers, `[1-9]` Ping a specific device (4x burst with loss/min/avg/max), `[C]` Copy your virtual IP, `[L]` Copy full diagnostic report & logs (uptime, drops, per-port/per-IP stats), `[R]` Rotate oldest lane onto a fresh port, `[Q]` / `Ctrl+C` Quit.
 - **GitHub Actions CI/CD:** Automatically tests, builds `cflan.exe`, and publishes GitHub Releases on every `v*` tag.
 
 ## Architecture

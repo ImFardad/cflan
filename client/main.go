@@ -37,7 +37,7 @@ import (
 var wintunDLL []byte
 
 const (
-	appVersion = "1.4.1"
+	appVersion = "1.4.2"
 
 	msgPacket   = 0x01
 	msgPeers    = 0x02
@@ -92,9 +92,10 @@ type wsLane struct {
 	done         chan struct{}
 	closeOnce    sync.Once
 	createdAt    time.Time
-	lastPongNano atomic.Int64
-	rttMs        atomic.Int64
-	closed       atomic.Bool
+	lastPongNano     atomic.Int64
+	rttMs            atomic.Int64
+	closed           atomic.Bool
+	intentionalClose atomic.Bool
 }
 
 func newWSLane(id, port int, remoteIP, connID string, conn *websocket.Conn) *wsLane {
@@ -208,29 +209,41 @@ type laneSnapshot struct {
 }
 
 type AppState struct {
-	mu          sync.RWMutex
-	lanesMu     sync.RWMutex
-	renderMu    sync.Mutex
-	workerURL   string
-	colo        string
-	selfIP      string
-	selfIP4     [4]byte
-	selfName    string
-	peers       []PeerMeta
-	peerRTT     map[string]int64
-	statusText  string
-	connectedAt time.Time
-	handovers   atomic.Uint64
-	reconnects  atomic.Uint64
-	logs        []string
-	txPackets   atomic.Uint64
-	rxPackets   atomic.Uint64
-	txBytes     atomic.Uint64
-	rxBytes     atomic.Uint64
-	droppedTx   atomic.Uint64
-	lanes       []*wsLane
-	targetLanes int
-	burst       burstTracker
+	mu              sync.RWMutex
+	lanesMu         sync.RWMutex
+	renderMu        sync.Mutex
+	workerURL       string
+	colo            string
+	selfIP          string
+	selfIP4         [4]byte
+	selfName        string
+	peers           []PeerMeta
+	peerRTT         map[string]int64
+	statusText      string
+	startedAt       time.Time
+	lastStateChange time.Time
+	totalOnline     time.Duration
+	totalOffline    time.Duration
+	isOnline        bool
+	connectedAt     time.Time
+	handoverSec     int
+	portPool        []int
+	handovers       atomic.Uint64
+	handoverFails   atomic.Uint64
+	laneDrops       atomic.Uint64
+	reconnects      atomic.Uint64
+	logs            []string
+	allLogs         []string
+	portStats       map[int]*endpointStat
+	ipStats         map[string]*endpointStat
+	txPackets       atomic.Uint64
+	rxPackets       atomic.Uint64
+	txBytes         atomic.Uint64
+	rxBytes         atomic.Uint64
+	droppedTx       atomic.Uint64
+	lanes           []*wsLane
+	targetLanes     int
+	burst           burstTracker
 }
 
 func newAppState(workerURL, selfName string, targetLanes int) *AppState {
@@ -259,6 +272,10 @@ func (s *AppState) addLog(line string) {
 	s.logs = append(s.logs, entry)
 	if len(s.logs) > 5 {
 		s.logs = s.logs[len(s.logs)-5:]
+	}
+	s.allLogs = append(s.allLogs, entry)
+	if len(s.allLogs) > maxFullLogs {
+		s.allLogs = s.allLogs[len(s.allLogs)-maxFullLogs:]
 	}
 	s.mu.Unlock()
 }
@@ -806,8 +823,9 @@ func renderUI(state *AppState) {
 	}
 
 	out.WriteString(fmt.Sprintf("%s├────────────────────────────────────────────────────────────────────┤%s\n", ansiCyan, ansiReset))
-	out.WriteString(fmt.Sprintf("  %sHotkeys:%s %s[P]%s Ping All  %s[1-9]%s Ping #  %s[C]%s Copy IP  %s[R]%s Rotate Port  %s[Q]%s Quit\n",
+	out.WriteString(fmt.Sprintf("  %sHotkeys:%s %s[P]%s Ping All  %s[1-9]%s Ping #  %s[C]%s Copy IP  %s[L]%s Copy Logs  %s[R]%s Rotate  %s[Q]%s Quit\n",
 		ansiDim, ansiReset,
+		ansiBold+ansiCyan, ansiReset,
 		ansiBold+ansiCyan, ansiReset,
 		ansiBold+ansiCyan, ansiReset,
 		ansiBold+ansiCyan, ansiReset,
@@ -1114,6 +1132,7 @@ func main() {
 			if resp != nil {
 				code = resp.StatusCode
 			}
+			state.recordDialResult(port, targetIP, err)
 			return nil, PeersPayload{}, code, err
 		}
 		_ = conn.SetReadDeadline(time.Now().Add(laneReadDeadline))
@@ -1122,12 +1141,14 @@ func main() {
 			msgType, data, err := conn.ReadMessage()
 			if err != nil {
 				_ = conn.Close()
+				state.recordDialResult(port, targetIP, err)
 				return nil, PeersPayload{}, 0, err
 			}
 			if msgType == websocket.BinaryMessage && len(data) > 1 && data[0] == msgPeers {
 				var initPayload PeersPayload
 				if err := json.Unmarshal(data[1:], &initPayload); err != nil {
 					_ = conn.Close()
+					state.recordDialResult(port, targetIP, err)
 					return nil, PeersPayload{}, 0, err
 				}
 				id := int(laneSeq.Add(1))
@@ -1137,6 +1158,7 @@ func main() {
 						remoteIP = h
 					}
 				}
+				state.recordDialResult(port, remoteIP, nil)
 				lane := newWSLane(id, port, remoteIP, connID, conn)
 				return lane, initPayload, 200, nil
 			}
@@ -1195,8 +1217,9 @@ func main() {
 	state.peers = initPayload.Peers
 	state.connectedAt = time.Now()
 	state.statusText = "ONLINE"
+	state.initTelemetry(handoverSec, portPool)
 	state.addLane(firstLane)
-	state.addLog(fmt.Sprintf("Connected on :%d as %s (%s)", firstLane.port, deviceName, initPayload.SelfIP))
+	state.addLog(fmt.Sprintf("Connected on :%d (%s) as %s (%s)", firstLane.port, firstLane.remoteIP, deviceName, initPayload.SelfIP))
 
 	stopCh := make(chan struct{})
 	var stopOnce sync.Once
@@ -1253,14 +1276,32 @@ func main() {
 
 		// Per-lane reader
 		go func() {
+			var readErr error
 			defer func() {
 				close(laneDone)
 				lane.close()
 				state.removeLane(lane)
+				intentional := lane.intentionalClose.Load()
+				life := time.Since(lane.createdAt)
+				errStr := ""
+				if readErr != nil {
+					errStr = readErr.Error()
+				}
+				state.recordLaneDrop(lane.port, lane.remoteIP, life, errStr, intentional)
+				if !intentional {
+					state.laneDrops.Add(1)
+					select {
+					case <-stopCh:
+					default:
+						state.addLog(fmt.Sprintf("Lane :%d (%s) dropped after %s (%s)",
+							lane.port, lane.remoteIP, life.Round(time.Second), errStr))
+					}
+				}
 				if state.laneCount() == 0 {
 					select {
 					case <-stopCh:
 					default:
+						state.setOnlineState(false)
 						state.reconnects.Add(1)
 						state.mu.Lock()
 						state.statusText = "RECONNECTING..."
@@ -1275,6 +1316,7 @@ func main() {
 				_ = lane.conn.SetReadDeadline(time.Now().Add(laneReadDeadline))
 				msgType, data, err := lane.conn.ReadMessage()
 				if err != nil {
+					readErr = err
 					return
 				}
 				lane.lastPongNano.Store(time.Now().UnixNano())
@@ -1385,6 +1427,7 @@ func main() {
 				shutdown()
 				return
 			}
+			state.handoverFails.Add(1)
 			state.addLog(fmt.Sprintf("Handover to :%d failed (%v)", newPort, err))
 			return
 		}
@@ -1401,10 +1444,11 @@ func main() {
 		time.Sleep(400 * time.Millisecond)
 		if old != nil && state.laneCount() > 1 {
 			oldPort := old.port
+			old.intentionalClose.Store(true)
 			old.close()
 			state.removeLane(old)
 			state.handovers.Add(1)
-			state.addLog(fmt.Sprintf("%s: :%d -> :%d (seamless)", reason, oldPort, newPort))
+			state.addLog(fmt.Sprintf("%s: :%d -> :%d (%s) (seamless)", reason, oldPort, newPort, newLane.remoteIP))
 		}
 	}
 
@@ -1477,6 +1521,9 @@ func main() {
 						renderUI(state)
 						break
 					}
+					if wasEmpty {
+						state.setOnlineState(true)
+					}
 					state.mu.Lock()
 					state.peers = payload.Peers
 					if wasEmpty {
@@ -1487,9 +1534,9 @@ func main() {
 					state.addLane(lane)
 					startLane(lane)
 					if wasEmpty {
-						state.addLog(fmt.Sprintf("Restored on :%d (%s)", lane.port, payload.SelfIP))
+						state.addLog(fmt.Sprintf("Restored on :%d (%s)", lane.port, lane.remoteIP))
 					} else {
-						state.addLog(fmt.Sprintf("Added backup lane on :%d", lane.port))
+						state.addLog(fmt.Sprintf("Added backup lane on :%d (%s)", lane.port, lane.remoteIP))
 					}
 				}
 				dialMu.Unlock()
@@ -1592,6 +1639,17 @@ func main() {
 					state.addLog(fmt.Sprintf("Copied %s to clipboard", ip))
 				} else {
 					state.addLog(fmt.Sprintf("Clipboard copy failed: %v", err))
+				}
+				renderUI(state)
+			case ch == 'l' || ch == 'L':
+				report := state.buildDiagnosticReport()
+				if err := copyToClipboard(report); err == nil {
+					state.mu.RLock()
+					nLogs := len(state.allLogs)
+					state.mu.RUnlock()
+					state.addLog(fmt.Sprintf("Copied diagnostic report (%d events) to clipboard!", nLogs))
+				} else {
+					state.addLog(fmt.Sprintf("Copy logs failed: %v", err))
 				}
 				renderUI(state)
 			case ch == 'r' || ch == 'R':

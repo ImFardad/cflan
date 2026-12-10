@@ -57,3 +57,19 @@ func TestParseTargetBaseAndURLs(t *testing.T) {
 		t.Fatalf("unexpected 8443 URL: %s", ws8443)
 	}
 }
+
+func TestDiagnosticReport(t *testing.T) {
+	s := newAppState("https://lan.imfardad.ir", "TestPC", 2)
+	s.setSelfIP("10.66.0.174")
+	s.initTelemetry(25, []int{443, 8443})
+	s.recordDialResult(443, "172.67.183.101", nil)
+	s.recordDialResult(8443, "104.21.18.218", nil)
+	s.addLog("Connected on :443")
+	report := s.buildDiagnosticReport()
+	if !strings.Contains(report, "=== cflan Diagnostic Report ===") {
+		t.Fatalf("missing report header")
+	}
+	if !strings.Contains(report, "172.67.183.101") || !strings.Contains(report, "Per-Port Reliability") {
+		t.Fatalf("missing reliability breakdown in report:\n%s", report)
+	}
+}
