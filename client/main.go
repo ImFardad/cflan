@@ -36,7 +36,7 @@ import (
 var wintunDLL []byte
 
 const (
-	appVersion = "1.5.0"
+	appVersion = "1.5.1"
 
 	msgPacket   = 0x01
 	msgPeers    = 0x02
@@ -978,7 +978,7 @@ func main() {
 	portsFlag := flag.String("ports", "", "Comma-separated HTTPS ports (default 443,8443,2053,2083,2087,2096)")
 	lanesFlag := flag.Int("lanes", 3, "Concurrent WebSocket lanes across ports & DNS IPs (1-5)")
 	handoverFlag := flag.Int("handover", 12, "Seamless port handover interval in seconds (0 to disable)")
-	tlsFlag := flag.String("tls", "utls-frag", "TLS mode: utls-frag, utls, std-frag, std")
+	tlsFlag := flag.String("tls", "utls", "TLS mode: utls (Chrome fingerprint) or std (Go default)")
 	resetFlag := flag.Bool("reset", false, "Clear stale sessions in the room before connecting")
 	flag.Parse()
 
@@ -1003,10 +1003,8 @@ func main() {
 	}
 	handoverSec := *handoverFlag
 	tlsMode := strings.ToLower(strings.TrimSpace(*tlsFlag))
-	switch tlsMode {
-	case "utls-frag", "utls", "std-frag", "std":
-	default:
-		tlsMode = "utls-frag"
+	if tlsMode != "std" {
+		tlsMode = "utls"
 	}
 
 	hostname, _ := os.Hostname()

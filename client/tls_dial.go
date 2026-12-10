@@ -6,43 +6,9 @@ import (
 	"crypto/tls"
 	"math/big"
 	"net"
-	"time"
 
 	utls "github.com/refraction-networking/utls"
 )
-
-// fragmentConn splits only the initial TLS ClientHello write into small TCP segments
-// to evade stateless/linear SNI DPI inspection, then passes all subsequent writes directly.
-type fragmentConn struct {
-	net.Conn
-	fragmented bool
-}
-
-func (f *fragmentConn) Write(b []byte) (int, error) {
-	if f.fragmented || len(b) <= 24 {
-		return f.Conn.Write(b)
-	}
-	f.fragmented = true
-
-	total := 0
-	offset := 0
-	for offset < len(b) {
-		chunkSize := 16 + randInt(13) // 16..28 bytes per TCP segment
-		if offset+chunkSize > len(b) {
-			chunkSize = len(b) - offset
-		}
-		n, err := f.Conn.Write(b[offset : offset+chunkSize])
-		total += n
-		if err != nil {
-			return total, err
-		}
-		offset += chunkSize
-		if offset < len(b) {
-			time.Sleep(time.Duration(1+randInt(3)) * time.Millisecond)
-		}
-	}
-	return total, nil
-}
 
 func randInt(max int) int {
 	if max <= 1 {
@@ -56,16 +22,8 @@ func randInt(max int) int {
 }
 
 func dialTLSWithMode(ctx context.Context, rawConn net.Conn, serverName, mode string) (net.Conn, error) {
-	useFrag := mode == "utls-frag" || mode == "std-frag"
-	useUTLS := mode == "utls-frag" || mode == "utls"
-
-	transportConn := rawConn
-	if useFrag {
-		transportConn = &fragmentConn{Conn: rawConn}
-	}
-
-	if !useUTLS {
-		tlsConn := tls.Client(transportConn, &tls.Config{
+	if mode == "std" {
+		tlsConn := tls.Client(rawConn, &tls.Config{
 			ServerName: serverName,
 			NextProtos: []string{"http/1.1"},
 		})
@@ -87,7 +45,7 @@ func dialTLSWithMode(ctx context.Context, rawConn net.Conn, serverName, mode str
 		}
 	}
 
-	uConn := utls.UClient(transportConn, &utls.Config{
+	uConn := utls.UClient(rawConn, &utls.Config{
 		ServerName: serverName,
 	}, utls.HelloCustom)
 	if err := uConn.ApplyPreset(&spec); err != nil {

@@ -2,9 +2,9 @@
 
 A lightweight, low-latency **Virtual LAN (VLAN)** for Windows LAN gaming powered by **Cloudflare Workers + Durable Objects** (free tier) and a native **Go + Wintun** client.
 
-## Features (v1.5.0)
+## Features (v1.5.1)
 
-- **DPI Mitigation (`uTLS` + `ClientHello` Fragmentation):** Impersonates Google Chrome's TLS fingerprint (`HelloChrome_Auto`) with `http/1.1` ALPN and fragments the initial TLS `ClientHello` across small TCP segments (`--tls utls-frag`, configurable with `utls`, `std-frag`, `std`) plus jittered heartbeats.
+- **Chrome TLS Fingerprint & Jittered Keepalive:** Impersonates Google Chrome's TLS fingerprint via `uTLS` (`HelloChrome_Auto` with `http/1.1` ALPN, or `--tls std`) and uses jittered heartbeats (1.8s–2.5s).
 - **Multi-Port Active Lanes + Seamless Handover:** Runs 3 concurrent WebSocket lanes by default (`--lanes`) across your domain's DNS A records and Cloudflare HTTPS ports (`443`, `8443`, `2053`, `2083`, `2087`, `2096`), rotating the oldest lane every 12s (`--handover`) before ISP timeouts hit.
 - **Smartest-Lane Routing:** Both client and Worker automatically route traffic over the healthiest, lowest-latency lane with zero duplicate packets.
 - **Static Deterministic Virtual IPs:** Each device gets a deterministic IP in `10.66.0.10–250` derived from its `clientId` (or pass `--ip 10.66.0.x`), so friends **never swap IPs** across reconnects or restarts.
