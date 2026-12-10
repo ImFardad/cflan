@@ -18,13 +18,14 @@ type endpointStat struct {
 	lastErr   string
 }
 
-func (s *AppState) initTelemetry(handoverSec int, ports []int) {
+func (s *AppState) initTelemetry(handoverSec int, tlsMode string, ports []int) {
 	now := time.Now()
 	s.mu.Lock()
 	s.startedAt = now
 	s.lastStateChange = now
 	s.isOnline = true
 	s.handoverSec = handoverSec
+	s.tlsMode = tlsMode
 	s.portPool = append([]int(nil), ports...)
 	s.portStats = make(map[int]*endpointStat)
 	s.ipStats = make(map[string]*endpointStat)
@@ -153,6 +154,7 @@ func (s *AppState) buildDiagnosticReport() string {
 	selfIP := s.selfIP
 	targetLanes := s.targetLanes
 	handoverSec := s.handoverSec
+	tlsMode := s.tlsMode
 	portPool := append([]int(nil), s.portPool...)
 	connAt := s.connectedAt
 	peers := append([]PeerMeta(nil), s.peers...)
@@ -186,7 +188,7 @@ func (s *AppState) buildDiagnosticReport() string {
 	b.WriteString(fmt.Sprintf("Version       : v%s (%s/%s)\n", appVersion, runtime.GOOS, runtime.GOARCH))
 	b.WriteString(fmt.Sprintf("WorkerURL     : %s (Edge: %s)\n", workerURL, colo))
 	b.WriteString(fmt.Sprintf("Device        : %s | VirtualIP: %s | Adapter: %s\n", selfName, selfIP, tunName))
-	b.WriteString(fmt.Sprintf("Config        : targetLanes=%d | handoverSec=%d | ports=%v\n", targetLanes, handoverSec, portPool))
+	b.WriteString(fmt.Sprintf("Config        : targetLanes=%d | handoverSec=%d | tls=%s | ports=%v\n", targetLanes, handoverSec, tlsMode, portPool))
 	b.WriteString(fmt.Sprintf("OnlineNow     : %v | BestWorkerRTT: %d ms\n", online, bestRTT))
 	if !connAt.IsZero() && online {
 		b.WriteString(fmt.Sprintf("CurrentStreak : %s\n", formatDuration(now.Sub(connAt))))

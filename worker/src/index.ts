@@ -77,7 +77,7 @@ export default {
       return Response.json({
         ok: true,
         service: "cflan-switch",
-        version: "1.4.0",
+        version: "1.5.0",
         colo: cf?.colo ?? "unknown",
         ts: Date.now(),
       });
@@ -156,7 +156,7 @@ export class LanSwitch extends DurableObject<Env> {
       const isLegacyReplace = !connId || !meta.connId;
       const isSameClient = meta.clientId === clientId;
       const isSameConn = connId !== "" && meta.connId === connId;
-      const isStaleSameName = meta.name === name && now - meta.lastSeen > 5_000;
+      const isStaleSameName = meta.clientId !== clientId && meta.name === name && now - meta.lastSeen > 5_000;
 
       if (isSameConn || (isSameClient && isLegacyReplace) || isStaleSameName) {
         reusedIp = meta.ip;

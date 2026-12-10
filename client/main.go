@@ -5,7 +5,6 @@ import (
 	"bytes"
 	"context"
 	"crypto/rand"
-	"crypto/tls"
 	_ "embed"
 	"encoding/binary"
 	"encoding/hex"
@@ -37,7 +36,7 @@ import (
 var wintunDLL []byte
 
 const (
-	appVersion = "1.4.2"
+	appVersion = "1.5.0"
 
 	msgPacket   = 0x01
 	msgPeers    = 0x02
@@ -49,9 +48,9 @@ const (
 	tunName = "cflan0"
 	tunMTU  = 1420
 
-	laneReadDeadline  = 10 * time.Second
-	laneWriteDeadline = 6 * time.Second
-	lanePingInterval  = 2500 * time.Millisecond
+	laneReadDeadline  = 6 * time.Second
+	laneWriteDeadline = 5 * time.Second
+	lanePingBase      = 1800 * time.Millisecond
 
 	ansiReset  = "\033[0m"
 	ansiBold   = "\033[1m"
@@ -183,7 +182,7 @@ func (l *wsLane) isHealthy(nowNano int64) bool {
 	if l.closed.Load() {
 		return false
 	}
-	return nowNano-l.lastPongNano.Load() <= int64(8*time.Second)
+	return nowNano-l.lastPongNano.Load() <= int64(5*time.Second)
 }
 
 func (l *wsLane) close() {
@@ -227,6 +226,7 @@ type AppState struct {
 	isOnline        bool
 	connectedAt     time.Time
 	handoverSec     int
+	tlsMode         string
 	portPool        []int
 	handovers       atomic.Uint64
 	handoverFails   atomic.Uint64
@@ -282,8 +282,12 @@ func (s *AppState) addLog(line string) {
 
 func (s *AppState) addLane(l *wsLane) {
 	s.lanesMu.Lock()
+	wasZero := len(s.lanes) == 0
 	s.lanes = append(s.lanes, l)
 	s.lanesMu.Unlock()
+	if wasZero {
+		s.setOnlineState(true)
+	}
 }
 
 func (s *AppState) removeLane(l *wsLane) {
@@ -295,7 +299,11 @@ func (s *AppState) removeLane(l *wsLane) {
 		}
 	}
 	s.lanes = filtered
+	nowZero := len(s.lanes) == 0
 	s.lanesMu.Unlock()
+	if nowZero {
+		s.setOnlineState(false)
+	}
 }
 
 func (s *AppState) laneCount() int {
@@ -968,8 +976,9 @@ func main() {
 	nameFlag := flag.String("name", "", "Device name shown to peers")
 	ipFlag := flag.String("ip", "", "Optional static LAN IP (e.g. 10.66.0.10)")
 	portsFlag := flag.String("ports", "", "Comma-separated HTTPS ports (default 443,8443,2053,2083,2087,2096)")
-	lanesFlag := flag.Int("lanes", 2, "Concurrent WebSocket lanes across ports & DNS IPs (1-5)")
-	handoverFlag := flag.Int("handover", 25, "Seamless port handover interval in seconds (0 to disable)")
+	lanesFlag := flag.Int("lanes", 3, "Concurrent WebSocket lanes across ports & DNS IPs (1-5)")
+	handoverFlag := flag.Int("handover", 12, "Seamless port handover interval in seconds (0 to disable)")
+	tlsFlag := flag.String("tls", "utls-frag", "TLS mode: utls-frag, utls, std-frag, std")
 	resetFlag := flag.Bool("reset", false, "Clear stale sessions in the room before connecting")
 	flag.Parse()
 
@@ -993,6 +1002,12 @@ func main() {
 		targetLanes = 5
 	}
 	handoverSec := *handoverFlag
+	tlsMode := strings.ToLower(strings.TrimSpace(*tlsFlag))
+	switch tlsMode {
+	case "utls-frag", "utls", "std-frag", "std":
+	default:
+		tlsMode = "utls-frag"
+	}
 
 	hostname, _ := os.Hostname()
 	if hostname == "" {
@@ -1109,21 +1124,28 @@ func main() {
 			Timeout:   4 * time.Second,
 			KeepAlive: 15 * time.Second,
 		}
+		dialTCP := func(ctx context.Context, network, addr string) (net.Conn, error) {
+			if targetIP == "" {
+				return netDialer.DialContext(ctx, network, addr)
+			}
+			_, origPort, err := net.SplitHostPort(addr)
+			if err != nil || origPort == "" {
+				origPort = strconv.Itoa(port)
+			}
+			return netDialer.DialContext(ctx, network, net.JoinHostPort(targetIP, origPort))
+		}
 		dialer := websocket.Dialer{
 			HandshakeTimeout: 6 * time.Second,
-			NetDialContext: func(ctx context.Context, network, addr string) (net.Conn, error) {
-				if targetIP == "" {
-					return netDialer.DialContext(ctx, network, addr)
-				}
-				_, origPort, err := net.SplitHostPort(addr)
-				if err != nil || origPort == "" {
-					origPort = strconv.Itoa(port)
-				}
-				return netDialer.DialContext(ctx, network, net.JoinHostPort(targetIP, origPort))
-			},
+			NetDialContext:   dialTCP,
 		}
 		if targetBase.wsScheme == "wss" {
-			dialer.TLSClientConfig = &tls.Config{ServerName: targetBase.hostname}
+			dialer.NetDialTLSContext = func(ctx context.Context, network, addr string) (net.Conn, error) {
+				rawConn, err := dialTCP(ctx, network, addr)
+				if err != nil {
+					return nil, err
+				}
+				return dialTLSWithMode(ctx, rawConn, targetBase.hostname, tlsMode)
+			}
 		}
 
 		conn, resp, err := dialer.Dial(wsURL, dialHeaders)
@@ -1217,7 +1239,7 @@ func main() {
 	state.peers = initPayload.Peers
 	state.connectedAt = time.Now()
 	state.statusText = "ONLINE"
-	state.initTelemetry(handoverSec, portPool)
+	state.initTelemetry(handoverSec, tlsMode, portPool)
 	state.addLane(firstLane)
 	state.addLog(fmt.Sprintf("Connected on :%d (%s) as %s (%s)", firstLane.port, firstLane.remoteIP, deviceName, initPayload.SelfIP))
 
@@ -1246,23 +1268,21 @@ func main() {
 		writeBuf := make([]byte, offset+tunMTU+128)
 		laneDone := make(chan struct{})
 
-		// Per-lane heartbeat
+		// Per-lane jittered heartbeat (1.8s-2.5s)
 		go func() {
-			ticker := time.NewTicker(lanePingInterval)
-			defer ticker.Stop()
-
 			pf0 := make([]byte, 9)
 			pf0[0] = msgPing
 			binary.BigEndian.PutUint64(pf0[1:9], uint64(time.Now().UnixNano()))
 			lane.sendControl(pf0)
 
 			for {
+				wait := lanePingBase + time.Duration(randInt(700))*time.Millisecond
 				select {
 				case <-stopCh:
 					return
 				case <-laneDone:
 					return
-				case <-ticker.C:
+				case <-time.After(wait):
 					pf := make([]byte, 9)
 					pf[0] = msgPing
 					binary.BigEndian.PutUint64(pf[1:9], uint64(time.Now().UnixNano()))
@@ -1301,7 +1321,6 @@ func main() {
 					select {
 					case <-stopCh:
 					default:
-						state.setOnlineState(false)
 						state.reconnects.Add(1)
 						state.mu.Lock()
 						state.statusText = "RECONNECTING..."
@@ -1520,9 +1539,6 @@ func main() {
 						state.addLog(fmt.Sprintf("Reconnect :%d (%s) failed: %v", p, ip, err))
 						renderUI(state)
 						break
-					}
-					if wasEmpty {
-						state.setOnlineState(true)
 					}
 					state.mu.Lock()
 					state.peers = payload.Peers

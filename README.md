@@ -2,9 +2,10 @@
 
 A lightweight, low-latency **Virtual LAN (VLAN)** for Windows LAN gaming powered by **Cloudflare Workers + Durable Objects** (free tier) and a native **Go + Wintun** client.
 
-## Features (v1.4.2)
+## Features (v1.5.0)
 
-- **Multi-Port Active Lanes + Seamless Handover:** Runs 2 concurrent WebSocket lanes by default (configurable via `--lanes`) across your domain's own DNS A records and Cloudflare HTTPS ports (`443`, `8443`, `2053`, `2083`, `2087`, `2096`), proactively rotating the oldest lane every 25s (`--handover`) onto a fresh port without dropping a single packet.
+- **DPI Mitigation (`uTLS` + `ClientHello` Fragmentation):** Impersonates Google Chrome's TLS fingerprint (`HelloChrome_Auto`) with `http/1.1` ALPN and fragments the initial TLS `ClientHello` across small TCP segments (`--tls utls-frag`, configurable with `utls`, `std-frag`, `std`) plus jittered heartbeats.
+- **Multi-Port Active Lanes + Seamless Handover:** Runs 3 concurrent WebSocket lanes by default (`--lanes`) across your domain's DNS A records and Cloudflare HTTPS ports (`443`, `8443`, `2053`, `2083`, `2087`, `2096`), rotating the oldest lane every 12s (`--handover`) before ISP timeouts hit.
 - **Smartest-Lane Routing:** Both client and Worker automatically route traffic over the healthiest, lowest-latency lane with zero duplicate packets.
 - **Static Deterministic Virtual IPs:** Each device gets a deterministic IP in `10.66.0.10–250` derived from its `clientId` (or pass `--ip 10.66.0.x`), so friends **never swap IPs** across reconnects or restarts.
 - **Custom Domain Ready:** Works seamlessly with your Cloudflare Custom Domain (`--url https://lan.yourdomain.com`) or `workers.dev`.

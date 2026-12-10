@@ -61,7 +61,7 @@ func TestParseTargetBaseAndURLs(t *testing.T) {
 func TestDiagnosticReport(t *testing.T) {
 	s := newAppState("https://lan.imfardad.ir", "TestPC", 2)
 	s.setSelfIP("10.66.0.174")
-	s.initTelemetry(25, []int{443, 8443})
+	s.initTelemetry(12, "utls-frag", []int{443, 8443})
 	s.recordDialResult(443, "172.67.183.101", nil)
 	s.recordDialResult(8443, "104.21.18.218", nil)
 	s.addLog("Connected on :443")
@@ -71,5 +71,45 @@ func TestDiagnosticReport(t *testing.T) {
 	}
 	if !strings.Contains(report, "172.67.183.101") || !strings.Contains(report, "Per-Port Reliability") {
 		t.Fatalf("missing reliability breakdown in report:\n%s", report)
+	}
+}
+
+func TestFragmentConn(t *testing.T) {
+	c1, c2 := net.Pipe()
+	defer c1.Close()
+	defer c2.Close()
+
+	fc := &fragmentConn{Conn: c1}
+	payload := make([]byte, 100)
+	for i := range payload {
+		payload[i] = byte(i)
+	}
+
+	var chunks int
+	done := make(chan []byte, 1)
+	go func() {
+		var got []byte
+		buf := make([]byte, 256)
+		for len(got) < len(payload) {
+			n, err := c2.Read(buf)
+			if err != nil {
+				break
+			}
+			chunks++
+			got = append(got, buf[:n]...)
+		}
+		done <- got
+	}()
+
+	n, err := fc.Write(payload)
+	if err != nil || n != len(payload) {
+		t.Fatalf("Write failed: n=%d err=%v", n, err)
+	}
+	got := <-done
+	if len(got) != len(payload) {
+		t.Fatalf("got %d bytes, want %d", len(got), len(payload))
+	}
+	if chunks < 3 {
+		t.Fatalf("expected fragmented first write (>=3 chunks), got %d", chunks)
 	}
 }
